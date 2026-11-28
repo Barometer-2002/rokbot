@@ -2948,7 +2948,7 @@ test(
   const realMeta = loadGatewayTemplateMetadata(path.join(NATIVE_ROOT, 'recipes/gateway-template.json'));
   assert.equal(realMeta.bodyOffset, 38303476);
   assert.equal(realMeta.bodyCapacity, 24600);
-  assert.equal(realMeta.bodyLengthOffset, 38328852);
+  assert.equal(realMeta.bodyLengthOffset, 38330492);
 
   const tplJsonRaw = fs.readFileSync(path.join(NATIVE_ROOT, 'recipes/gateway-template.json'));
   const tplJsonGbp = loadBytepatchRecipe(path.join(NATIVE_ROOT, 'recipes/gateway-template.json.gbp.gz'));

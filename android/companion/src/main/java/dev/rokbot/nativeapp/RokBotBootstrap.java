@@ -178,7 +178,7 @@ public class RokBotBootstrap {
                 if (isReactActivity(activity)) RokBotAvatarManager.onReactResumed(activity);
                 if (isReactActivity(activity)) ImageViewerTakeover.onReactResumed(activity);
                 if (isReactActivity(activity)) ComposerSuggestionsOverlay.onReactResumed(activity);
-                if (isReactActivity(activity)) BotProfileModelOverlay.onReactResumed(activity);
+                // Retired: BotProfileModelOverlay is replaced by the inline HBC top Bot Profile card (BotProfileCardBridge).
                 if (isReactActivity(activity) && Storage.isPaired(activity)) {
                     // Returning from ProfileActivity or another app: repaint, then re-fetch.
                     getMainHandler().post(() -> rescanActivityIdentity(activity));
@@ -197,7 +197,6 @@ public class RokBotBootstrap {
                     RokBotAvatarManager.onReactPaused(activity);
                     ImageViewerTakeover.onReactPaused(activity);
                     ComposerSuggestionsOverlay.onReactPaused(activity);
-                    BotProfileModelOverlay.onReactPaused(activity);
                 }
             }
 
@@ -643,6 +642,18 @@ public class RokBotBootstrap {
 
     public static Activity getCurrentActivity() {
         return sCurrentActivity.get();
+    }
+
+    static Activity getActiveActivity() {
+        Activity cur = sCurrentActivity.get();
+        if (cur != null && !cur.isFinishing() && !cur.isDestroyed()) {
+            return cur;
+        }
+        Activity main = sLastMainActivity.get();
+        if (main != null && !main.isFinishing() && !main.isDestroyed()) {
+            return main;
+        }
+        return null;
     }
 
     public static Uri normalizeDeepLink(Uri uri) {

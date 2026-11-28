@@ -49,7 +49,8 @@ public class UsageActivity extends Activity {
     private static final int REQUEST_EXPORT = 7311;
     /** Optional intent extras: the range to open on (today / 7d / 30d / all / custom + from / to). */
     public static final String EXTRA_RANGE = "dev.rokbot.nativeapp.extra.USAGE_RANGE",
-            EXTRA_FROM = "dev.rokbot.nativeapp.extra.USAGE_FROM", EXTRA_TO = "dev.rokbot.nativeapp.extra.USAGE_TO";
+            EXTRA_FROM = "dev.rokbot.nativeapp.extra.USAGE_FROM", EXTRA_TO = "dev.rokbot.nativeapp.extra.USAGE_TO",
+            EXTRA_AGENT_ID = "dev.rokbot.nativeapp.extra.USAGE_AGENT_ID";
     private static final String[][] RANGES = {
         {"today", "今天", "Today"},
         {"7d", "7 天", "7 days"},
@@ -106,6 +107,10 @@ public class UsageActivity extends Activity {
         String askedTo = opener != null ? opener.getStringExtra(EXTRA_TO) : null;
         mRangeId = UsageModel.initialPeriod(opener != null ? opener.getStringExtra(EXTRA_RANGE) : null, askedFrom, askedTo);
         if ("custom".equals(mRangeId)) { mFrom = askedFrom; mTo = askedTo; }
+        String askedAgent = opener != null ? opener.getStringExtra(EXTRA_AGENT_ID) : null;
+        if (askedAgent != null && !askedAgent.trim().isEmpty()) {
+            mFilters.put("agent", askedAgent.trim());
+        }
         if (savedInstanceState != null) {
             // Recreated (rotation, process death): keep what was on screen.
             mRangeId = savedInstanceState.getString(STATE_RANGE, mRangeId);

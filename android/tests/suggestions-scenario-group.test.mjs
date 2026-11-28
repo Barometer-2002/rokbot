@@ -45,7 +45,7 @@ test('Android companion sources wire scenario models, per-Bot model routes, crea
   assert.ok(boot.includes('NewChatChooserSheet.show'), 'RokBotBootstrap opens NewChatChooserSheet');
   assert.ok(boot.includes('CreateGroupActivity.class'), 'RokBotBootstrap launches CreateGroupActivity');
   assert.ok(boot.includes('ComposerSuggestionsOverlay.onReactResumed'), 'RokBotBootstrap wires ComposerSuggestionsOverlay');
-  assert.ok(boot.includes('BotProfileModelOverlay.onReactResumed'), 'RokBotBootstrap wires BotProfileModelOverlay');
+  assert.ok(!boot.includes('BotProfileModelOverlay.onReactResumed'), 'BotProfileModelOverlay retired in favor of inline HBC top card');
   assert.ok(!boot.includes('SettingsSuggestionsOverlay'), 'the floating settings card is gone');
   assert.ok(boot.includes('matchesSuggestionsSettingsLabel(s)'), 'RokBotBootstrap routes the Input Suggestions row');
 
@@ -75,8 +75,8 @@ test('Android companion sources wire scenario models, per-Bot model routes, crea
 
   assert.ok(!fs.existsSync(path.join(SRC, 'SettingsSuggestionsOverlay.java')), 'SettingsSuggestionsOverlay removed');
 
-  const botOverlay = fs.readFileSync(path.join(SRC, 'BotProfileModelOverlay.java'), 'utf8');
-  assert.ok(botOverlay.includes('ModelsActivity.EXTRA_AGENT_ID'), 'BotProfileModelOverlay opens ModelsActivity for current Bot');
+  const cardBridge = fs.readFileSync(path.join(SRC, 'BotProfileCardBridge.java'), 'utf8');
+  assert.ok(cardBridge.includes('ModelsActivity.EXTRA_AGENT_ID'), 'BotProfileCardBridge opens ModelsActivity for current Bot');
 });
 
 test('MockHostServer supports scenarioRoutes, botRoutes, suggestions v2 settings/phrases, and /api/createGroup end to end', async t => {

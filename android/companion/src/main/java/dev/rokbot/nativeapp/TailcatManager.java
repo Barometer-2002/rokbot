@@ -792,6 +792,18 @@ public final class TailcatManager {
         return current.path;
     }
 
+    boolean isHealthySnapshot() {
+        synchronized (lock) {
+            return active != null && wasReady && unhealthySinceMs == 0L;
+        }
+    }
+
+    boolean hasActiveTunnelSnapshot() {
+        synchronized (lock) {
+            return active != null;
+        }
+    }
+
     public void clear() {
         TunnelSession old;
         synchronized (lock) {

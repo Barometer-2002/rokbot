@@ -1714,6 +1714,7 @@ public class ModelsActivity extends Activity {
         new Thread(() -> {
             try {
                 JSONObject res = HostApiClient.saveModelConfig(this, payload, mAdminPassword);
+                BotProfileCardBridge.invalidateCache();
                 if (mDestroyed) return;
                 mMain.post(() -> {
                     if (mDestroyed) return;

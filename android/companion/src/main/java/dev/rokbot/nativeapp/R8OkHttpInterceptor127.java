@@ -55,6 +55,11 @@ public final class R8OkHttpInterceptor127 implements Xl.w {
             return handleSkillPublication(request);
         }
 
+        // 2b. Local RN Bot profile card bridge (https://rokbot.local/bot/profile, /bot/action)
+        if (url != null && BotProfileCardBridge.isBridgeRequest(url.s(), host, path)) {
+            return handleBotProfileCard(request, httpMethod, path, url.toString());
+        }
+
         // 3. Redirect cloud endpoints & native RPCs to Self-Hosted Gateway
         if (!GatewayEndpointRouter.isTargetCloudEndpoint(host)) observeSuggestionsAgent(path, request.a());
         if (GatewayEndpointRouter.isTargetCloudEndpoint(host)) {
@@ -329,15 +334,28 @@ public final class R8OkHttpInterceptor127 implements Xl.w {
         return h >= 0 ? fullUrl.substring(q, h) : fullUrl.substring(q);
     }
 
-    private static Xl.F jsonOkResponse(Xl.D request, String json) {
+    private Xl.F handleBotProfileCard(Xl.D request, String httpMethod, String path, String fullUrl) {
+        byte[] body = "POST".equals(httpMethod)
+                ? readRequestBodyBytes(request.a(), BotProfileCardBridge.MAX_ACTION_BYTES)
+                : null;
+        BotProfileCardBridge.BridgeResponse res =
+                BotProfileCardBridge.handleHttpRequest(mContext, httpMethod, path, fullUrl, body);
+        return jsonStatusResponse(request, res.statusCode, res.jsonBody);
+    }
+
+    private static Xl.F jsonStatusResponse(Xl.D request, int code, String json) {
         return new Xl.F.a()
                 .s(request)
                 .p(Xl.C.d)
-                .g(200)
-                .m("OK")
+                .g(code)
+                .m(code >= 200 && code < 300 ? "OK" : "Error")
                 .j("Content-Type", "application/json")
-                .b(Xl.G.b.d(json.getBytes(StandardCharsets.UTF_8), Xl.y.e.b("application/json")))
+                .b(Xl.G.b.d((json != null ? json : "{}").getBytes(StandardCharsets.UTF_8), Xl.y.e.b("application/json")))
                 .c();
+    }
+
+    private static Xl.F jsonOkResponse(Xl.D request, String json) {
+        return jsonStatusResponse(request, 200, json);
     }
 
     private static Xl.F jsonErrorResponse(Xl.D request, int code, String message) {

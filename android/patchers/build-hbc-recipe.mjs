@@ -35,17 +35,25 @@ export const HBC98_OPCODES = {
   NewObject: 4,
   NewArray: 8,
   Mov: 16,
+  TypeOf: 21,
   Add: 30,
   GetParentEnvironment: 52,
+  StoreToEnvironment: 55,
+  LoadFromEnvironment: 59,
   GetGlobalObject: 61,
+  CreateFunctionEnvironment: 64,
   GetByIdShort: 68,
   GetById: 69,
   GetByIdLong: 70,
   TryGetById: 72,
   TryGetByIdLong: 73,
+  PutByIdStrict: 75,
+  PutByIdStrictLong: 77,
   DefineOwnById: 86,
   DefineOwnByIdLong: 87,
   DefineOwnInDenseArray: 90,
+  GetByVal: 93,
+  GetByIndex: 94,
   Call1: 108,
   Call2: 110,
   Call3: 111,
@@ -63,10 +71,16 @@ export const HBC98_OPCODES = {
   LoadConstNull: 148,
   LoadConstTrue: 149,
   LoadConstFalse: 150,
+  LoadConstZero: 151,
   ReifyArgumentsStrict: 162,
+  JmpLong: 175,
+  JmpTrueLong: 177,
   JmpFalseLong: 179,
+  JmpUndefinedLong: 181,
+  JNotLessLong: 186,
   JStrictEqual: 211,
   JStrictEqualLong: 212,
+  JStrictNotEqualLong: 214,
 };
 
 // Operand widths in bytes for all 219 HBC v98 opcodes (derived from ios/tools/hbc98/opcodes-v98.json).
@@ -593,6 +607,414 @@ export function buildBackendCallBody(hbc, innerClosureFnIdx) {
   return Buffer.from([...prefix, ...fallback, ...bypass]);
 }
 
+/**
+ * Minimal HBC v98 bytecode assembler tracking register frame size, property caches, and Addr32 labels.
+ */
+class HbcAsm {
+  constructor(hbc) {
+    this.hbc = hbc;
+    this.bytes = [];
+    this.labels = new Map();
+    this.fixups = [];
+    this.maxReg = 0;
+    this.readCache = 0;
+    this.writeCache = 0;
+  }
+
+  r(reg) {
+    if (reg < 0 || reg > 255) throw new Error(`Register out of Reg8 range: ${reg}`);
+    if (reg > this.maxReg) this.maxReg = reg;
+    return reg;
+  }
+
+  sid(text) {
+    return requireStringId(this.hbc, text);
+  }
+
+  nextReadCache() {
+    if (this.readCache >= 255) throw new Error('ReadCacheSize overflow (>= 255)');
+    return this.readCache++;
+  }
+
+  nextWriteCache() {
+    if (this.writeCache >= 255) throw new Error('WriteCacheSize overflow (>= 255)');
+    return this.writeCache++;
+  }
+
+  label(name) {
+    if (this.labels.has(name)) throw new Error(`Duplicate label: ${name}`);
+    this.labels.set(name, this.bytes.length);
+  }
+
+  u8(v) { this.bytes.push(v & 0xff); }
+  u16(v) { this.bytes.push(v & 0xff, (v >>> 8) & 0xff); }
+  i32(v) { this.bytes.push(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff); }
+  u32(v) { this.i32(v); }
+
+  _emitIdOp(shortOp, longOp, a, b, cache, key) {
+    const id = this.sid(key);
+    if (id < 65536) {
+      this.u8(shortOp); this.u8(a); this.u8(b); this.u8(cache); this.u16(id);
+    } else {
+      this.u8(longOp); this.u8(a); this.u8(b); this.u8(cache); this.u32(id);
+    }
+  }
+
+  _emitJump1(op, target, reg) {
+    const insPos = this.bytes.length;
+    this.u8(op);
+    this.fixups.push({ insPos, patchOff: this.bytes.length, target });
+    this.i32(0);
+    if (reg !== undefined) this.u8(this.r(reg));
+  }
+
+  _emitJump2(op, target, ra, rb) {
+    const insPos = this.bytes.length;
+    this.u8(op);
+    this.fixups.push({ insPos, patchOff: this.bytes.length, target });
+    this.i32(0);
+    this.u8(this.r(ra));
+    this.u8(this.r(rb));
+  }
+
+  newObject(dst) { this.u8(HBC98_OPCODES.NewObject); this.u8(this.r(dst)); }
+  newArray(dst, size = 0) { this.u8(HBC98_OPCODES.NewArray); this.u8(this.r(dst)); this.u16(size); }
+  mov(dst, src) { this.u8(HBC98_OPCODES.Mov); this.u8(this.r(dst)); this.u8(this.r(src)); }
+  typeOf(dst, src) { this.u8(HBC98_OPCODES.TypeOf); this.u8(this.r(dst)); this.u8(this.r(src)); }
+  add(dst, lhs, rhs) { this.u8(HBC98_OPCODES.Add); this.u8(this.r(dst)); this.u8(this.r(lhs)); this.u8(this.r(rhs)); }
+  getParentEnvironment(dst, depth = 0) { this.u8(HBC98_OPCODES.GetParentEnvironment); this.u8(this.r(dst)); this.u8(depth); }
+  storeToEnvironment(envReg, slot, valReg) { this.u8(HBC98_OPCODES.StoreToEnvironment); this.u8(this.r(envReg)); this.u8(slot); this.u8(this.r(valReg)); }
+  loadFromEnvironment(dst, envReg, slot) { this.u8(HBC98_OPCODES.LoadFromEnvironment); this.u8(this.r(dst)); this.u8(this.r(envReg)); this.u8(slot); }
+  getGlobalObject(dst) { this.u8(HBC98_OPCODES.GetGlobalObject); this.u8(this.r(dst)); }
+  createFunctionEnvironment(dst, numSlots) { this.u8(HBC98_OPCODES.CreateFunctionEnvironment); this.u8(this.r(dst)); this.u8(numSlots); }
+  getById(dst, obj, key) { this._emitIdOp(HBC98_OPCODES.GetById, HBC98_OPCODES.GetByIdLong, this.r(dst), this.r(obj), this.nextReadCache(), key); }
+  tryGetById(dst, obj, key) { this._emitIdOp(HBC98_OPCODES.TryGetById, HBC98_OPCODES.TryGetByIdLong, this.r(dst), this.r(obj), this.nextReadCache(), key); }
+  putByIdStrict(obj, val, key) { this._emitIdOp(HBC98_OPCODES.PutByIdStrict, HBC98_OPCODES.PutByIdStrictLong, this.r(obj), this.r(val), this.nextWriteCache(), key); }
+  defineOwnById(obj, val, key) { this._emitIdOp(HBC98_OPCODES.DefineOwnById, HBC98_OPCODES.DefineOwnByIdLong, this.r(obj), this.r(val), this.nextWriteCache(), key); }
+  defineOwnInDenseArray(arr, val, idx) { this.u8(HBC98_OPCODES.DefineOwnInDenseArray); this.u8(this.r(arr)); this.u8(this.r(val)); this.u8(idx); }
+  getByVal(dst, obj, keyReg) { this.u8(HBC98_OPCODES.GetByVal); this.u8(this.r(dst)); this.u8(this.r(obj)); this.u8(this.r(keyReg)); }
+  getByIndex(dst, arr, idx) { this.u8(HBC98_OPCODES.GetByIndex); this.u8(this.r(dst)); this.u8(this.r(arr)); this.u8(idx); }
+  call1(dst, fn, a0) { this.u8(HBC98_OPCODES.Call1); this.u8(this.r(dst)); this.u8(this.r(fn)); this.u8(this.r(a0)); }
+  call2(dst, fn, a0, a1) { this.u8(HBC98_OPCODES.Call2); this.u8(this.r(dst)); this.u8(this.r(fn)); this.u8(this.r(a0)); this.u8(this.r(a1)); }
+  call3(dst, fn, a0, a1, a2) { this.u8(HBC98_OPCODES.Call3); this.u8(this.r(dst)); this.u8(this.r(fn)); this.u8(this.r(a0)); this.u8(this.r(a1)); this.u8(this.r(a2)); }
+  call4(dst, fn, a0, a1, a2, a3) { this.u8(HBC98_OPCODES.Call4); this.u8(this.r(dst)); this.u8(this.r(fn)); this.u8(this.r(a0)); this.u8(this.r(a1)); this.u8(this.r(a2)); this.u8(this.r(a3)); }
+  ret(reg) { this.u8(HBC98_OPCODES.Ret); this.u8(this.r(reg)); }
+  createClosureLong(dst, envReg, fnIdx) { this.u8(HBC98_OPCODES.CreateClosureLongIndex); this.u8(this.r(dst)); this.u8(this.r(envReg)); this.u32(fnIdx); }
+  loadParam(dst, idx) { this.u8(HBC98_OPCODES.LoadParam); this.u8(this.r(dst)); this.u8(idx); }
+  loadConstNumber(dst, n) {
+    if (n === 0) { this.u8(HBC98_OPCODES.LoadConstZero); this.u8(this.r(dst)); }
+    else if (n > 0 && n <= 255) { this.u8(HBC98_OPCODES.LoadConstUInt8); this.u8(this.r(dst)); this.u8(n); }
+    else { this.u8(HBC98_OPCODES.LoadConstInt); this.u8(this.r(dst)); this.i32(n); }
+  }
+  loadConstString(dst, text) { emitLoadConstString(this.bytes, this.r(dst), this.sid(text)); }
+  loadConstUndefined(dst) { this.u8(HBC98_OPCODES.LoadConstUndefined); this.u8(this.r(dst)); }
+  loadConstNull(dst) { this.u8(HBC98_OPCODES.LoadConstNull); this.u8(this.r(dst)); }
+  loadConstTrue(dst) { this.u8(HBC98_OPCODES.LoadConstTrue); this.u8(this.r(dst)); }
+  loadConstFalse(dst) { this.u8(HBC98_OPCODES.LoadConstFalse); this.u8(this.r(dst)); }
+  jmpLong(target) { this._emitJump1(HBC98_OPCODES.JmpLong, target); }
+  jmpTrueLong(target, reg) { this._emitJump1(HBC98_OPCODES.JmpTrueLong, target, reg); }
+  jmpFalseLong(target, reg) { this._emitJump1(HBC98_OPCODES.JmpFalseLong, target, reg); }
+  jmpUndefinedLong(target, reg) { this._emitJump1(HBC98_OPCODES.JmpUndefinedLong, target, reg); }
+  jNotLessLong(target, ra, rb) { this._emitJump2(HBC98_OPCODES.JNotLessLong, target, ra, rb); }
+  jStrictEqualLong(target, ra, rb) { this._emitJump2(HBC98_OPCODES.JStrictEqualLong, target, ra, rb); }
+  jStrictNotEqualLong(target, ra, rb) { this._emitJump2(HBC98_OPCODES.JStrictNotEqualLong, target, ra, rb); }
+
+  buildLiteralString(dst, tmp, text) {
+    this.loadConstString(dst, '');
+    for (const ch of text) {
+      this.loadConstString(tmp, ch);
+      this.add(dst, dst, tmp);
+    }
+  }
+
+  finish() {
+    for (const f of this.fixups) {
+      const targetPos = this.labels.get(f.target);
+      if (targetPos === undefined) throw new Error(`Undefined jump label: ${f.target}`);
+      const rel = targetPos - f.insPos;
+      this.bytes[f.patchOff] = rel & 0xff;
+      this.bytes[f.patchOff + 1] = (rel >>> 8) & 0xff;
+      this.bytes[f.patchOff + 2] = (rel >>> 16) & 0xff;
+      this.bytes[f.patchOff + 3] = (rel >>> 24) & 0xff;
+    }
+    return {
+      bytecode: Buffer.from(this.bytes),
+      frameSize: this.maxReg + 16,
+      readCacheSize: this.readCache,
+      writeCacheSize: this.writeCache,
+    };
+  }
+}
+
+/**
+ * Builds the 4 HBC functions replacing ProfileSuggestionsSection and its 3 inner closures
+ * to render the Bot detail top "Model & Status" card via the https://rokbot.local/bot/* bridge.
+ */
+export function buildBotProfileCardBodies(hbc, anchors) {
+  // 1. ProfileSuggestionsSection(props) -> paramCount: 2
+  const pss = new HbcAsm(hbc);
+  pss.loadConstUndefined(0);
+  pss.getParentEnvironment(3, 0);
+  pss.createFunctionEnvironment(4, 4); // [0]=agentId, [1]=agentName, [2]=setData, [3]=RN
+  pss.getGlobalObject(2);
+  pss.tryGetById(18, 2, '__r');
+  pss.loadConstNumber(19, anchors.reactModuleId);
+  pss.call2(5, 18, 0, 19); // r5 = React
+  pss.loadConstNumber(19, anchors.rnModuleId);
+  pss.call2(6, 18, 0, 19); // r6 = RN
+  pss.storeToEnvironment(4, 3, 6);
+
+  // Unconditional hook #1: const [data, setData] = React.useState(null)
+  pss.getById(18, 5, 'useState');
+  pss.loadConstNull(19);
+  pss.call2(18, 18, 5, 19);
+  pss.getByIndex(7, 18, 0); // r7 = data
+  pss.getByIndex(8, 18, 1); // r8 = setData
+  pss.storeToEnvironment(4, 2, 8);
+
+  // Extract agentId & agentName safely (empty if missing or isGroup)
+  pss.loadConstString(9, '');
+  pss.loadConstString(10, '');
+  pss.loadParam(1, 1);
+  pss.jmpFalseLong('afterAgent', 1);
+  pss.getById(1, 1, 'agent');
+  pss.jmpFalseLong('afterAgent', 1);
+  pss.getById(18, 1, 'isGroup');
+  pss.jmpTrueLong('afterAgent', 18);
+  pss.getById(18, 1, 'id');
+  pss.jmpFalseLong('afterAgent', 18);
+  pss.add(9, 9, 18);
+  pss.getById(18, 1, 'name');
+  pss.jmpFalseLong('afterAgent', 18);
+  pss.add(10, 10, 18);
+  pss.label('afterAgent');
+  pss.storeToEnvironment(4, 0, 9);
+  pss.storeToEnvironment(4, 1, 10);
+
+  // Unconditional hook #2: React.useEffect(effectFn, [agentId, agentName])
+  pss.getById(18, 5, 'useEffect');
+  pss.createClosureLong(19, 4, anchors.pssEffectFn.index);
+  pss.newArray(11, 2);
+  pss.defineOwnInDenseArray(11, 9, 0);
+  pss.defineOwnInDenseArray(11, 10, 1);
+  pss.call3(18, 18, 5, 19, 11);
+
+  // Render guards (strictly after all hooks)
+  pss.jmpFalseLong('retNull', 9);
+  pss.jmpFalseLong('retNull', 7);
+  pss.getById(18, 7, 'ok');
+  pss.jmpFalseLong('retNull', 18);
+  pss.getById(11, 7, 'rows');
+  pss.jmpFalseLong('retNull', 11);
+  pss.getById(12, 11, 'length');
+  pss.jmpFalseLong('retNull', 12);
+
+  pss.loadFromEnvironment(17, 3, anchors.pssInsetGroupEnvSlot);
+  pss.getById(21, 17, 'InsetGroupNavRow');
+  pss.loadFromEnvironment(22, 3, anchors.pssJsxEnvSlot);
+  pss.getById(23, 22, 'jsx');
+  pss.newArray(13, 0); // children
+  pss.loadConstNumber(14, 0); // i = 0
+
+  pss.label('loop');
+  pss.jNotLessLong('afterLoop', 14, 12);
+  pss.getByVal(15, 11, 14); // row = rows[i]
+  pss.newObject(16); // rowProps
+  pss.getById(18, 15, 'label');
+  pss.defineOwnById(16, 18, 'label');
+  pss.getById(18, 15, 'detail');
+  pss.defineOwnById(16, 18, 'detail');
+  pss.loadConstNumber(18, 2);
+  pss.defineOwnById(16, 18, 'detailNumberOfLines');
+
+  pss.newObject(19); // actionPayload
+  pss.getById(18, 15, 'action');
+  pss.defineOwnById(19, 18, 'action');
+  pss.defineOwnById(19, 9, 'agentId');
+  pss.defineOwnById(19, 10, 'agentName');
+
+  pss.createClosureLong(18, 4, anchors.pssOnPressFn.index);
+  pss.getById(20, 18, 'bind');
+  pss.loadConstNull(24);
+  pss.call3(18, 20, 18, 24, 19);
+  pss.defineOwnById(16, 18, 'onPress');
+
+  pss.getById(19, 15, 'key');
+  pss.call4(18, 23, 0, 21, 16, 19); // jsx(InsetGroupNavRow, rowProps, row.key)
+  pss.getById(19, 13, 'push');
+  pss.call2(19, 19, 13, 18);
+
+  pss.loadConstNumber(18, 1);
+  pss.add(14, 14, 18);
+  pss.jmpLong('loop');
+
+  pss.label('afterLoop');
+  pss.newObject(16); // groupProps
+  pss.getById(18, 7, 'header');
+  pss.defineOwnById(16, 18, 'header');
+  pss.defineOwnById(16, 13, 'children');
+  pss.getById(18, 17, 'InsetGroup');
+  pss.getById(19, 22, 'jsxs');
+  pss.call3(18, 19, 0, 18, 16);
+  pss.ret(18);
+
+  pss.label('retNull');
+  pss.loadConstNull(18);
+  pss.ret(18);
+
+  // 2. effectFn() -> paramCount: 1
+  const eff = new HbcAsm(hbc);
+  eff.loadConstUndefined(0);
+  eff.getParentEnvironment(1, 0);
+  eff.loadFromEnvironment(2, 1, 0); // agentId
+  eff.jmpFalseLong('retUndef', 2);
+  eff.loadFromEnvironment(3, 1, 1); // agentName
+  eff.loadFromEnvironment(4, 1, 2); // setData
+  eff.loadFromEnvironment(5, 1, 3); // RN
+
+  eff.getGlobalObject(6);
+  eff.tryGetById(7, 6, 'encodeURIComponent');
+  eff.buildLiteralString(8, 13, 'https://rokbot.local/bot/profile?agentId=');
+  eff.call2(13, 7, 0, 2);
+  eff.add(8, 8, 13);
+  eff.buildLiteralString(13, 14, '&agentName=');
+  eff.add(8, 8, 13);
+  eff.call2(13, 7, 0, 3);
+  eff.add(8, 8, 13);
+
+  eff.newObject(9); // box
+  eff.loadConstFalse(13);
+  eff.defineOwnById(9, 13, 'cancelled');
+  eff.loadConstNull(13);
+  eff.defineOwnById(9, 13, 'sub');
+  eff.defineOwnById(9, 8, 'url');
+  eff.defineOwnById(9, 4, 'setData');
+
+  eff.createClosureLong(10, 1, anchors.pssWorkerFn.index);
+  eff.getById(13, 10, 'bind');
+  eff.loadConstNull(14);
+  eff.loadConstNumber(15, 0);
+  eff.call4(11, 13, 10, 14, 9, 15); // trigger = workerFn.bind(null, box, 0)
+  eff.loadConstNumber(15, 2);
+  eff.call4(12, 13, 10, 14, 9, 15); // cleanup = workerFn.bind(null, box, 2)
+
+  eff.call1(13, 11, 0); // trigger()
+  eff.jmpFalseLong('retCleanup', 5);
+  eff.getById(13, 5, 'AppState');
+  eff.jmpFalseLong('retCleanup', 13);
+  eff.getById(14, 13, 'addEventListener');
+  eff.jmpFalseLong('retCleanup', 14);
+  eff.loadConstString(15, 'change');
+  eff.call3(15, 14, 13, 15, 11);
+  eff.putByIdStrict(9, 15, 'sub');
+
+  eff.label('retCleanup');
+  eff.ret(12);
+  eff.label('retUndef');
+  eff.ret(0);
+
+  // 3. workerFn(box, mode, arg) -> paramCount: 4
+  const wrk = new HbcAsm(hbc);
+  wrk.loadConstUndefined(0);
+  wrk.loadParam(1, 1); // box
+  wrk.loadParam(2, 2); // mode
+  wrk.loadParam(3, 3); // arg
+  wrk.loadConstNumber(4, 0);
+  wrk.jStrictEqualLong('mode0', 2, 4);
+  wrk.loadConstNumber(4, 1);
+  wrk.jStrictEqualLong('mode1', 2, 4);
+
+  // mode === 2 (cleanup)
+  wrk.loadConstTrue(4);
+  wrk.putByIdStrict(1, 4, 'cancelled');
+  wrk.getById(4, 1, 'sub');
+  wrk.jmpFalseLong('done', 4);
+  wrk.getById(5, 4, 'remove');
+  wrk.jmpFalseLong('done', 5);
+  wrk.call1(5, 5, 4);
+  wrk.jmpLong('done');
+
+  // mode === 1 (promise settled)
+  wrk.label('mode1');
+  wrk.getById(4, 1, 'cancelled');
+  wrk.jmpTrueLong('done', 4);
+  wrk.jmpFalseLong('done', 3);
+  wrk.getById(4, 3, 'json');
+  wrk.typeOf(5, 4);
+  wrk.loadConstString(6, 'function');
+  wrk.jStrictNotEqualLong('checkOk', 5, 6);
+  wrk.call1(4, 4, 3);
+  wrk.ret(4);
+  wrk.label('checkOk');
+  wrk.getById(4, 3, 'ok');
+  wrk.jmpFalseLong('done', 4);
+  wrk.getById(4, 1, 'setData');
+  wrk.call2(4, 4, 0, 3);
+  wrk.jmpLong('done');
+
+  // mode === 0 (initial fetch or AppState 'change')
+  wrk.label('mode0');
+  wrk.jmpUndefinedLong('afterStateCheck', 3);
+  wrk.loadConstString(4, 'active');
+  wrk.jStrictNotEqualLong('done', 3, 4);
+  wrk.label('afterStateCheck');
+  wrk.getById(4, 1, 'cancelled');
+  wrk.jmpTrueLong('done', 4);
+  wrk.getGlobalObject(4);
+  wrk.tryGetById(5, 4, 'Function');
+  wrk.getById(6, 5, 'prototype'); // noop
+  wrk.getParentEnvironment(7, 0);
+  wrk.createClosureLong(8, 7, anchors.pssWorkerFn.index);
+  wrk.getById(9, 8, 'bind');
+  wrk.loadConstNull(10);
+  wrk.loadConstNumber(11, 1);
+  wrk.call4(7, 9, 8, 10, 1, 11); // onSettled
+  wrk.tryGetById(8, 4, 'fetch');
+  wrk.getById(9, 1, 'url');
+  wrk.call2(8, 8, 0, 9);
+  wrk.getById(9, 8, 'then');
+  wrk.call3(8, 9, 8, 7, 6);
+  wrk.getById(9, 8, 'then');
+  wrk.call3(8, 9, 8, 7, 6);
+
+  wrk.label('done');
+  wrk.ret(0);
+
+  // 4. onPressFn(payload) -> paramCount: 2
+  const onp = new HbcAsm(hbc);
+  onp.loadConstUndefined(0);
+  onp.loadParam(1, 1);
+  onp.jmpFalseLong('done', 1);
+  onp.getGlobalObject(2);
+  onp.tryGetById(3, 2, 'Function');
+  onp.getById(4, 3, 'prototype'); // noop
+  onp.tryGetById(5, 2, 'JSON');
+  onp.getById(6, 5, 'stringify');
+  onp.call2(5, 6, 5, 1); // body = JSON.stringify(payload)
+  onp.newObject(6); // headers
+  onp.loadConstString(7, 'application/json');
+  onp.defineOwnById(6, 7, 'Content-Type');
+  onp.newObject(7); // opts
+  onp.loadConstString(8, 'POST');
+  onp.defineOwnById(7, 8, 'method');
+  onp.defineOwnById(7, 6, 'headers');
+  onp.defineOwnById(7, 5, 'body');
+  onp.buildLiteralString(8, 9, 'https://rokbot.local/bot/action');
+  onp.tryGetById(3, 2, 'fetch');
+  onp.call3(3, 3, 0, 8, 7);
+  onp.getById(5, 3, 'then');
+  onp.call3(3, 5, 3, 4, 4);
+  onp.label('done');
+  onp.ret(0);
+
+  return {
+    profileSuggestionsSection: pss.finish(),
+    pssEffectFn: eff.finish(),
+    pssWorkerFn: wrk.finish(),
+    pssOnPressFn: onp.finish(),
+  };
+}
+
 function encodeLargeFuncHeader({
   offset, paramCount, loopDepth = 0, bytecodeSize, nameId,
   numberRegCount = 0, nonPointerRegCount = 1, frameSize,
@@ -749,6 +1171,95 @@ export function discoverHbcAnchors(origBuf) {
     throw new Error('Could not resolve inner async closures for BackendClient.call / callPublic');
   }
 
+  const pssFn = findUniqueFunction(hbc, 'ProfileSuggestionsSection', () => true, 'ProfileSuggestionsSection');
+  const pssClosureIds = functionClosures(hbc, pssFn);
+  if (pssClosureIds.length !== 3) {
+    throw new Error(`Expected 3 direct closures in ProfileSuggestionsSection, got ${pssClosureIds.length}`);
+  }
+  const [pssEffectFn, pssWorkerFn, pssOnPressFn] = pssClosureIds.map(id => hbc.functions[id]);
+
+  // Discover ProfileSuggestionsSection parent env slots for InsetGroup/InsetGroupNavRow and jsx/jsxs
+  const pssInsns = decodeFunction(hbc.buf, pssFn);
+  const getParentIns = pssInsns.find(i => i.name === 'GetParentEnvironment');
+  if (!getParentIns) throw new Error('Could not find GetParentEnvironment in ProfileSuggestionsSection');
+  const parentEnvReg = getParentIns.operands[0];
+  const slotProps = new Map();
+  for (let i = 0; i + 1 < pssInsns.length; i++) {
+    const ins = pssInsns[i];
+    if (ins.name === 'LoadFromEnvironment' && ins.operands[1] === parentEnvReg) {
+      const dstReg = ins.operands[0];
+      const slot = ins.operands[2];
+      const next = pssInsns[i + 1];
+      if ((STRING_OPERAND_OPS.has(next.name) || next.name === 'GetByIdShort') && next.operands[1] === dstReg) {
+        const prop = hbc.strings[next.operands[next.operands.length - 1]];
+        if (!slotProps.has(slot)) slotProps.set(slot, new Set());
+        slotProps.get(slot).add(prop);
+      }
+    }
+  }
+  const findEnvSlot = (requiredProps, label) => {
+    const hits = [];
+    for (const [slot, props] of slotProps.entries()) {
+      if (requiredProps.every(p => props.has(p))) hits.push(slot);
+    }
+    if (hits.length !== 1) {
+      throw new Error(`Expected 1 parent env slot for ${label} (${requiredProps.join(',')}), got ${hits.length}`);
+    }
+    return hits[0];
+  };
+  const pssInsetGroupEnvSlot = findEnvSlot(['InsetGroup', 'InsetGroupNavRow'], 'InsetGroup');
+  const pssJsxEnvSlot = findEnvSlot(['jsx', 'jsxs'], 'jsx/jsxs');
+
+  // Discover Metro module IDs for `react` and `react-native` from global fn[0]'s __d(...) registrations
+  const findUniqueAnonModule = (requiredStrings, label) => {
+    const hits = [];
+    for (const fn of hbc.functions) {
+      if (fn.name !== '' || fn.bytecodeSize < 24 || fn.bytecodeSize > 20000) continue;
+      let insns;
+      try { insns = decodeFunction(hbc.buf, fn); } catch { continue; }
+      const seen = new Set();
+      for (const ins of insns) {
+        if (STRING_OPERAND_OPS.has(ins.name) || ins.name === 'GetByIdShort'
+            || ins.name === 'PutByIdStrict' || ins.name === 'PutByIdStrictLong') {
+          const sid = ins.operands[ins.operands.length - 1];
+          if (sid < hbc.strings.length) seen.add(hbc.strings[sid]);
+        }
+      }
+      if (requiredStrings.every(s => seen.has(s))) hits.push(fn);
+    }
+    if (hits.length !== 1) {
+      throw new Error(`Expected 1 anonymous factory for ${label} (${requiredStrings.join(',')}), got ${hits.length}`);
+    }
+    return hits[0];
+  };
+  const reactFactoryFn = findUniqueAnonModule(['useState', 'useEffect', 'createElement', 'version'], 'react');
+  const rnFactoryFn = findUniqueAnonModule(['AppState', 'StyleSheet', 'FlatList'], 'react-native');
+
+  const globalInsns = decodeFunction(hbc.buf, hbc.functions[0]);
+  const resolveMetroModuleId = (factoryFnIdx, label) => {
+    for (let i = 1; i + 1 < globalInsns.length; i++) {
+      const ins = globalInsns[i];
+      if ((ins.name === 'CreateClosure' || ins.name === 'CreateClosureLongIndex')
+          && ins.operands[2] === factoryFnIdx) {
+        const call = globalInsns[i + 1];
+        if (call.name === 'Call4' && call.operands[3] === ins.operands[0]) {
+          const modIdReg = call.operands[4];
+          for (let j = i - 1; j >= Math.max(0, i - 6); j--) {
+            const prev = globalInsns[j];
+            if (prev.operands[0] === modIdReg) {
+              if (prev.name === 'LoadConstUInt8' || prev.name === 'LoadConstInt') return prev.operands[1];
+              if (prev.name === 'LoadConstZero') return 0;
+              break;
+            }
+          }
+        }
+      }
+    }
+    throw new Error(`Could not resolve Metro module ID for ${label} (factory fn[${factoryFnIdx}])`);
+  };
+  const reactModuleId = resolveMetroModuleId(reactFactoryFn.index, 'react');
+  const rnModuleId = resolveMetroModuleId(rnFactoryFn.index, 'react-native');
+
   const anchors = {
     canRecord: findUniqueFunction(hbc, 'canRecord', fn => functionStrings(hbc, fn).has('identity'), 'canRecord'),
     record: findUniqueFunction(hbc, 'record', fn => {
@@ -782,6 +1293,14 @@ export function discoverHbcAnchors(origBuf) {
     callPublicInner,
     browserSignInScreen: findUniqueFunction(hbc, 'BrowserSignInScreen', () => true, 'BrowserSignInScreen'),
     settingsSheet: findUniqueFunction(hbc, 'SettingsSheet', () => true, 'SettingsSheet'),
+    profileSuggestionsSection: pssFn,
+    pssEffectFn,
+    pssWorkerFn,
+    pssOnPressFn,
+    pssInsetGroupEnvSlot,
+    pssJsxEnvSlot,
+    reactModuleId,
+    rnModuleId,
   };
 
   return { hbc, anchors };
@@ -922,11 +1441,16 @@ export function buildAndroidHbcRecipes(origBuf) {
 
   const callBody = buildBackendCallBody(hbc, anchors.callInner);
   const callPublicBody = buildBackendCallBody(hbc, anchors.callPublicInner);
+  const cardBodies = buildBotProfileCardBodies(hbc, anchors);
 
   const callBodyOff = bodyOffset + GATEWAY_BODY_CAPACITY;
   const callPublicBodyOff = callBodyOff + callBody.length;
-  const lfhRegionStart = align4(callPublicBodyOff + callPublicBody.length);
-  const lfhPad = Buffer.alloc(lfhRegionStart - (callPublicBodyOff + callPublicBody.length));
+  const pssBodyOff = callPublicBodyOff + callPublicBody.length;
+  const pssEffectOff = pssBodyOff + cardBodies.profileSuggestionsSection.bytecode.length;
+  const pssWorkerOff = pssEffectOff + cardBodies.pssEffectFn.bytecode.length;
+  const pssOnPressOff = pssWorkerOff + cardBodies.pssWorkerFn.bytecode.length;
+  const lfhRegionStart = align4(pssOnPressOff + cardBodies.pssOnPressFn.bytecode.length);
+  const lfhPad = Buffer.alloc(lfhRegionStart - (pssOnPressOff + cardBodies.pssOnPressFn.bytecode.length));
 
   const newLfhs = [];
   let lfhCursor = lfhRegionStart;
@@ -989,12 +1513,44 @@ export function buildAndroidHbcRecipes(origBuf) {
     }));
   }
 
+  const cardFnSpecs = [
+    { fn: anchors.profileSuggestionsSection, body: cardBodies.profileSuggestionsSection, offset: pssBodyOff },
+    { fn: anchors.pssEffectFn, body: cardBodies.pssEffectFn, offset: pssEffectOff },
+    { fn: anchors.pssWorkerFn, body: cardBodies.pssWorkerFn, offset: pssWorkerOff },
+    { fn: anchors.pssOnPressFn, body: cardBodies.pssOnPressFn, offset: pssOnPressOff },
+  ];
+  for (const spec of cardFnSpecs) {
+    if (spec.fn.overflow) {
+      spec.lfhOff = spec.fn.largeOff;
+    } else {
+      spec.lfhOff = lfhCursor;
+      lfhCursor += FULL_HDR_SIZE;
+      newLfhs.push(encodeLargeFuncHeader({
+        offset: spec.offset,
+        paramCount: spec.fn.paramCount,
+        loopDepth: 0,
+        bytecodeSize: spec.body.bytecode.length,
+        nameId: spec.fn.nameId,
+        numberRegCount: 0,
+        nonPointerRegCount: 0,
+        frameSize: spec.body.frameSize,
+        readCacheSize: spec.body.readCacheSize,
+        writeCacheSize: spec.body.writeCacheSize,
+        flags: spec.fn.flags || 5,
+      }));
+    }
+  }
+
   const gatewayBuf = Buffer.concat([
     origBuf.subarray(0, tailBase),
     labelHelperBody,
     bodySlot,
     callBody,
     callPublicBody,
+    cardBodies.profileSuggestionsSection.bytecode,
+    cardBodies.pssEffectFn.bytecode,
+    cardBodies.pssWorkerFn.bytecode,
+    cardBodies.pssOnPressFn.bytecode,
     lfhPad,
     ...newLfhs,
     Buffer.alloc(FOOTER_SIZE),
@@ -1044,6 +1600,27 @@ export function buildAndroidHbcRecipes(origBuf) {
     }).subarray(0, 37).copy(gatewayBuf, callPublicLfhOff);
   } else {
     writeOverflowSmallHeader(gatewayBuf, anchors.callPublic.smallOff, callPublicLfhOff);
+  }
+
+  // Update ProfileSuggestionsSection & 3 inner closure headers (gateway-template only)
+  for (const spec of cardFnSpecs) {
+    if (spec.fn.overflow) {
+      encodeLargeFuncHeader({
+        offset: spec.offset,
+        paramCount: spec.fn.paramCount,
+        loopDepth: 0,
+        bytecodeSize: spec.body.bytecode.length,
+        nameId: spec.fn.nameId,
+        numberRegCount: 0,
+        nonPointerRegCount: 0,
+        frameSize: spec.body.frameSize,
+        readCacheSize: spec.body.readCacheSize,
+        writeCacheSize: spec.body.writeCacheSize,
+        flags: spec.fn.flags || 5,
+      }).subarray(0, 37).copy(gatewayBuf, spec.lfhOff);
+    } else {
+      writeOverflowSmallHeader(gatewayBuf, spec.fn.smallOff, spec.lfhOff);
+    }
   }
 
   writeFooterSha1AndLength(gatewayBuf);

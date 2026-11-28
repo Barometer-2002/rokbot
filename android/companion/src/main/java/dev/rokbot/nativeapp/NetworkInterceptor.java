@@ -93,6 +93,11 @@ public class NetworkInterceptor implements Interceptor {
             return handleSkillPublication(request);
         }
 
+        // 2b. Local RN Bot profile card bridge (https://rokbot.local/bot/profile, /bot/action)
+        if (url != null && BotProfileCardBridge.isBridgeRequest(url.scheme(), host, path)) {
+            return handleBotProfileCard(request, httpMethod, path, url.toString());
+        }
+
         // 3. Redirect Cloud Endpoints & Native RPCs to Self-Hosted Gateway (direct or Tailcat tunnel)
         if (!isTargetCloudEndpoint(host)) observeSuggestionsAgent(path, request.body());
         if (isTargetCloudEndpoint(host)) {
@@ -353,15 +358,28 @@ public class NetworkInterceptor implements Interceptor {
         }
     }
 
-    private static Response jsonOkResponse(Request request, String json) {
+    private Response handleBotProfileCard(Request request, String httpMethod, String path, String fullUrl) {
+        byte[] body = "POST".equals(httpMethod)
+                ? readRequestBodyBytes(request.body(), BotProfileCardBridge.MAX_ACTION_BYTES)
+                : null;
+        BotProfileCardBridge.BridgeResponse res =
+                BotProfileCardBridge.handleHttpRequest(mContext, httpMethod, path, fullUrl, body);
+        return jsonStatusResponse(request, res.statusCode, res.jsonBody);
+    }
+
+    private static Response jsonStatusResponse(Request request, int code, String json) {
         return new Response.Builder()
             .request(request)
             .protocol(Protocol.HTTP_1_1)
-            .code(200)
-            .message("OK")
+            .code(code)
+            .message(code >= 200 && code < 300 ? "OK" : "Error")
             .header("Content-Type", "application/json")
-            .body(createBody("application/json", json.getBytes(StandardCharsets.UTF_8)))
+            .body(createBody("application/json", (json != null ? json : "{}").getBytes(StandardCharsets.UTF_8)))
             .build();
+    }
+
+    private static Response jsonOkResponse(Request request, String json) {
+        return jsonStatusResponse(request, 200, json);
     }
 
     private static Response jsonErrorResponse(Request request, int code, String message) {
