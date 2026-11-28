@@ -435,18 +435,26 @@ test('pinned installers verify as web client sources', { skip: !sources.length &
   const manifest = verifyBundle(entries);
   assert.equal(manifest.schema, 'rokbot-web-bundle/v1');
   assert.ok(entries.has('client/desktop/model-bridge.mjs'), 'model-bridge.mjs must be packaged');
+  const readEagerApp = origName => {
+    const coreKey = [...entries.keys()].find(k => /^renderer\/assets\/index\.eager-app-core-[0-9a-f]+\.js$/.test(k));
+    const orig = entries.get(origName)?.toString('utf8') ?? '';
+    const core = coreKey ? (entries.get(coreKey)?.toString('utf8') ?? '') : '';
+    return { core, orig, combined: `${core}\n${orig}` };
+  };
   if (built.rendererVersion === '1.3.0') {
-    const eager = entries.get('renderer/assets/index.eager-app-B8R_eIgV.js')?.toString('utf8') ?? '';
-    assert.ok(eager.includes('function jE(e){return!0}'));
-    assert.ok(eager.includes('rokbotActivityTime'));
+    const { core, combined } = readEagerApp('renderer/assets/index.eager-app-B8R_eIgV.js');
+    assert.ok(core.length > 0, 'index.eager-app-core-*.js must be emitted');
+    assert.ok(combined.includes('function jE(e){return!0}'));
+    assert.ok(combined.includes('rokbotActivityTime'));
     const screen = entries.get('renderer/assets/chunk-computer-screen-preview-CROh3_te.js')?.toString('utf8') ?? '';
     assert.ok(screen.includes('--rokbot-anchor-top'));
     const view = entries.get('renderer/assets/chunk-view-BwAtZhGc.js')?.toString('utf8') ?? '';
     assert.ok(view.includes('__rokbotAndroidBoot?.updateStatus?.delivery==="in-app"'));
   } else if (built.rendererVersion === '1.2.3') {
-    const eager = entries.get('renderer/assets/index.eager-app-DodVIpEt.js')?.toString('utf8') ?? '';
-    assert.ok(eager.includes('function kE(e){return!0}'));
-    assert.ok(eager.includes('rokbotActivityTime'));
+    const { core, combined } = readEagerApp('renderer/assets/index.eager-app-DodVIpEt.js');
+    assert.ok(core.length > 0, 'index.eager-app-core-*.js must be emitted');
+    assert.ok(combined.includes('function kE(e){return!0}'));
+    assert.ok(combined.includes('rokbotActivityTime'));
     const screen = entries.get('renderer/assets/chunk-computer-screen-preview-D0gd83rN.js')?.toString('utf8') ?? '';
     assert.ok(screen.includes('--rokbot-anchor-top'));
     const view = entries.get('renderer/assets/chunk-view-xV8CbwrQ.js')?.toString('utf8') ?? '';

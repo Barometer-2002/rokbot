@@ -18,6 +18,7 @@ import { appVersionArg, resolveAppVersion } from '../../mac/patchers/desktop/app
 import { withInstallerDiagnostic } from '../../windows/patchers/desktop/input-diagnostic.mjs';
 import { desktopEdges } from '../../mac/clients/desktop/local-services.mjs';
 import { rendererPatches, applyPinnedRendererPatch } from './renderer-patches.mjs';
+import { splitWebRenderer } from './split-eager.mjs';
 import { writeZip, createEntry } from './zip.mjs';
 import { writeBuildOutput } from './output.mjs';
 import { uploadBundle, adminPassword } from './upload.mjs';
@@ -126,7 +127,10 @@ export async function stageWebArchive(asar, archive, unpacked, recipes, verifyOn
     needed.add(file.path);
     if (file.source !== null) needed.add(file.source ?? file.path);
   }
-  if (!verifyOnly) for (const name of members) if (name.startsWith('dist/renderer/')) needed.add(name);
+  for (const name of members) {
+    if (!name.startsWith('dist/renderer/')) continue;
+    if (!verifyOnly || /\.(?:js|mjs)$/.test(name)) needed.add(name);
+  }
   for (const name of needed) {
     if (typeof name !== 'string' || name.includes('\\') || path.win32.parse(name).root || name.split('/').some(p => !p || p === '.' || p === '..'))
       throw new Error(`Invalid ASAR member path: ${name}`);
@@ -156,6 +160,7 @@ export async function verifyStagedRenderer(dist, build, patches = rendererPatche
     const file = path.join(dist, 'renderer', patch.file);
     await writeFile(file, applyPinnedRendererPatch(patch, await readFile(file)));
   }
+  const eagerSplit = await splitWebRenderer(path.join(dist, 'renderer'), build.desktopVersion);
   for (const file of [
     path.join(webRoot, 'client/bridge.js'),
     path.join(webRoot, 'client/android.css'),
@@ -167,7 +172,7 @@ export async function verifyStagedRenderer(dist, build, patches = rendererPatche
     if (!(await stat(file)).isFile()) throw new Error(`Missing Web bridge input: ${path.basename(file)}`);
   }
   await readWebIcons(repo);
-  return { preload, vncPreload };
+  return { preload, vncPreload, eagerSplit };
 }
 
 async function listFiles(root, prefix = '') {
@@ -250,9 +255,9 @@ async function main() {
     const patches = rendererPatches(renderer.desktopVersion);
     const windowsRecipes = await stageWebArchive(asar, originalAsar, unpacked, path.join(windowsDesktop, 'recipes'), verifyOnly, patches);
     const dist = path.join(unpacked, 'dist');
-    const { preload, vncPreload } = await verifyStagedRenderer(dist, renderer, patches, webIndexHtml);
+    const { preload, vncPreload, eagerSplit } = await verifyStagedRenderer(dist, renderer, patches, webIndexHtml);
     const recommended = renderer.desktopVersion === accepted[0];
-    const checks = { windowsRecipes, rendererPatches: patches.length };
+    const checks = { windowsRecipes, rendererPatches: patches.length, eagerSplit };
     if (verifyOnly) {
       console.log(JSON.stringify({ verified: true, rendererVersion: appVersion, upstreamRendererVersion: renderer.desktopVersion, recommended, asarSha256, checks }));
       return;
