@@ -87,6 +87,9 @@ export function objectFromBuffer(buf, h, shape, valueOff) {
 /** A Hermes closure: callable from JS (mocks get a plain function). */
 export class Closure {
   constructor(vm, index, env) { this.vm = vm; this.index = index; this.env = env; }
+  bind(thisArg, ...bound) {
+    return (...rest) => this.vm.run(this.index, this.env, thisArg, [...bound, ...rest]);
+  }
 }
 
 export class Env {
@@ -168,6 +171,7 @@ export class HbcVm {
         case 145: set(u8(1), this.str(u32(2))); next = pc + 6; break;
         case 16: set(u8(1), get(u8(2))); next = pc + 3; break;                  // Mov
         case 19: set(u8(1), !get(u8(2))); next = pc + 3; break;                 // Not
+        case 21: set(u8(1), typeof get(u8(2))); next = pc + 3; break;           // TypeOf
         case 23: set(u8(1), get(u8(2)) === get(u8(3))); next = pc + 4; break;   // StrictEq
         case 25: set(u8(1), get(u8(2)) !== get(u8(3))); next = pc + 4; break;   // StrictNeq
         case 30: set(u8(1), get(u8(2)) + get(u8(3))); next = pc + 4; break;     // Add
@@ -185,14 +189,19 @@ export class HbcVm {
         case 68: readCache(); set(u8(1), prop(get(u8(2)), this.str(u8(4)))); next = pc + 5; break;      // GetByIdShort
         case 69: readCache(); set(u8(1), prop(get(u8(2)), this.str(u16(4)))); next = pc + 6; break;     // GetById
         case 70: readCache(); set(u8(1), prop(get(u8(2)), this.str(u32(4)))); next = pc + 8; break;     // GetByIdLong
-        case 72: {                                                              // TryGetById
+        case 72: case 73: {                                                     // TryGetById / Long
           readCache();
-          const key = this.str(u16(4));
+          const key = this.str(op === 72 ? u16(4) : u32(4));
           if (!(key in get(u8(2)))) throw new ReferenceError(`${key} is not defined`);
-          set(u8(1), get(u8(2))[key]); next = pc + 6; break;
+          set(u8(1), get(u8(2))[key]); next = pc + (op === 72 ? 6 : 8); break;
         }
         case 74: case 75: writeCache(); get(u8(1))[this.str(u16(4))] = get(u8(2)); next = pc + 6; break;  // PutById
+        case 77: writeCache(); get(u8(1))[this.str(u32(4))] = get(u8(2)); next = pc + 8; break;           // PutByIdStrictLong
+        case 86: writeCache(); get(u8(1))[this.str(u16(4))] = get(u8(2)); next = pc + 6; break;           // DefineOwnById
+        case 87: writeCache(); get(u8(1))[this.str(u32(4))] = get(u8(2)); next = pc + 8; break;           // DefineOwnByIdLong
         case 93: set(u8(1), prop(get(u8(2)), get(u8(3)))); next = pc + 4; break;          // GetByVal
+        case 94: set(u8(1), prop(get(u8(2)), u8(3))); next = pc + 4; break;               // GetByIndex
+        case 4: set(u8(1), {}); next = pc + 2; break;                           // NewObject
         case 8: set(u8(1), []); next = pc + 4; break;                           // NewArray
         case 90: get(u8(1))[u8(3)] = get(u8(2)); next = pc + 4; break;          // DefineOwnInDenseArray
         case 1: set(u8(1), objectFromBuffer(b, this.h, u16(2), u16(4))); next = pc + 6; break;   // NewObjectWithBuffer

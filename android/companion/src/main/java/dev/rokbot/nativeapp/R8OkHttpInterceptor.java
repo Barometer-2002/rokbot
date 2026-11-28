@@ -55,6 +55,11 @@ public final class R8OkHttpInterceptor implements oj.v {
             return handleSkillPublication(request);
         }
 
+        // 2b. Local RN Bot profile card bridge (https://rokbot.local/bot/profile, /bot/action)
+        if (url != null && BotProfileCardBridge.isBridgeRequest(url.q(), host, path)) {
+            return handleBotProfileCard(request, httpMethod, path, url.toString());
+        }
+
         // 3. Rewrite official RokBot / Sand / Cursor cloud endpoints to paired RokBot Host
         if (!GatewayEndpointRouter.isTargetCloudEndpoint(host)) observeSuggestionsAgent(path, request.a());
         if (GatewayEndpointRouter.isTargetCloudEndpoint(host)) {
@@ -321,15 +326,28 @@ public final class R8OkHttpInterceptor implements oj.v {
         return h > q ? fullUrl.substring(q + 1, h) : fullUrl.substring(q + 1);
     }
 
-    private static oj.E jsonOkResponse(oj.C request, String json) {
+    private oj.E handleBotProfileCard(oj.C request, String httpMethod, String path, String fullUrl) {
+        byte[] body = "POST".equals(httpMethod)
+                ? readRequestBodyBytes(request.a(), BotProfileCardBridge.MAX_ACTION_BYTES)
+                : null;
+        BotProfileCardBridge.BridgeResponse res =
+                BotProfileCardBridge.handleHttpRequest(mContext, httpMethod, path, fullUrl, body);
+        return jsonStatusResponse(request, res.statusCode, res.jsonBody);
+    }
+
+    private static oj.E jsonStatusResponse(oj.C request, int code, String json) {
         return new oj.E.a()
                 .s(request)
                 .p(oj.B.d)
-                .g(200)
-                .m("OK")
+                .g(code)
+                .m(code >= 200 && code < 300 ? "OK" : "Error")
                 .j("Content-Type", "application/json")
-                .b(oj.F.a.d(json.getBytes(StandardCharsets.UTF_8), oj.x.e.c("application/json")))
+                .b(oj.F.a.d((json != null ? json : "{}").getBytes(StandardCharsets.UTF_8), oj.x.e.c("application/json")))
                 .c();
+    }
+
+    private static oj.E jsonOkResponse(oj.C request, String json) {
+        return jsonStatusResponse(request, 200, json);
     }
 
     private static oj.E jsonErrorResponse(oj.C request, int code, String message) {

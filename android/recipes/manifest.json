@@ -14,7 +14,7 @@
   ],
   "hbcVersion": 98,
   "hbcSha256": "64e24ecfe7957772290fa9780901639dcbfafa7b7c71951c7dcb7f1dc60d5fb6",
-  "companionDexSha256": "5ae3aae291283bd6c46715706a91ff700aff4b2f1217392fdb1ccea5905e0132",
+  "companionDexSha256": "dfd1ce87ae15e98230f03e6f3a4408d5ea8612e20a6504716f8da4447e33ea47",
   "baseApkSha256": "c08f1bc3feb434ce58c683fabe1d6f5190c367f6192700700cb6c50c2724fb98",
   "bundleSize": 41995776,
   "compatibility": {
@@ -64,14 +64,14 @@
       "target": "assets/gateway-template.hbc",
       "patch": "gateway-template-3283.hbc.gbp.gz",
       "sourceSha256": "64e24ecfe7957772290fa9780901639dcbfafa7b7c71951c7dcb7f1dc60d5fb6",
-      "targetSha256": "238c813615d44ace81ec7bb86fdd1f8c3e0fae7928168903f10867e59d0306c0",
-      "targetBytes": 42021592
+      "targetSha256": "cdb63f0e18e55223aed6fa32ea0387f01f2e2bc06a15ba65a2270f12bfde1db6",
+      "targetBytes": 42023252
     },
     {
       "target": "assets/gateway-template.json",
       "patch": "gateway-template-3283.json.gbp.gz",
       "sourceSha256": "64e24ecfe7957772290fa9780901639dcbfafa7b7c71951c7dcb7f1dc60d5fb6",
-      "targetSha256": "dd4ff608f2d43f4145a70e8177301f8ae4615f42746582eb5a493c2444bb9679",
+      "targetSha256": "b6c9d663d219bdb105d5b04ab9f0545cc75649be5ff2db3fb2885fe69605f16d",
       "targetBytes": 2185
     }
   ]
