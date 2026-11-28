@@ -1,5 +1,8 @@
 package dev.rokbot.nativeapp;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.content.Context;
 import android.graphics.BitmapFactory;
@@ -17,10 +20,14 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.VelocityTracker;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
+import android.view.Window;
 import android.view.WindowInsets;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -31,11 +38,17 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -57,25 +70,41 @@ final class ImageViewerTakeover {
     private static final String TEST_ID_PAGER = "image-viewer-home-clip";
     private static final String EXPO_IMAGE = "expo.modules.image.ExpoImageViewWrapper";
     private static final long MIN_SCAN_INTERVAL_MS = 120L;
-    private static final int MAX_CACHED_FILES = 8;
+    private static final long ACTIVE_OVERLAY_SCAN_INTERVAL_MS = 500L;
+    private static final long TAP_IDENTITY_TTL_MS = 2500L;
+    private static final long TAP_SETTLE_GRACE_MS = 320L;
+    private static final long OPEN_SETTLE_GRACE_MS = 140L;
+    private static final int MAX_CACHED_FILES = 16;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    private static final ExecutorService IO = Executors.newSingleThreadExecutor(r -> new Thread(r, "rokbot-image-prepare"));
+    private static final ExecutorService IO = Executors.newFixedThreadPool(2, r -> new Thread(r, "rokbot-image-prepare"));
     private static final WeakHashMap<View, Boolean> HOOKED = new WeakHashMap<>();
+    private static final WeakHashMap<Window, Boolean> HOOKED_WINDOWS = new WeakHashMap<>();
+    /** Cached reflection Field lookups by class + field name. */
+    private static final Map<Class<?>, Map<String, Field>> FIELD_CACHE = new ConcurrentHashMap<>();
     /** Prepared files per source key (the cache trim on the IO thread removes entries too). */
-    private static final Map<String, ZoomImageView.Source> PREPARED = new java.util.concurrent.ConcurrentHashMap<>();
-    private static final Map<String, Boolean> FAILED = new java.util.HashMap<>();
+    private static final Map<String, ZoomImageView.Source> PREPARED = new ConcurrentHashMap<>();
+    private static final Map<String, Boolean> FAILED = new ConcurrentHashMap<>();
+    private static final Set<String> PREPARING_KEYS = ConcurrentHashMap.newKeySet();
 
     private static WeakReference<Activity> sActivity = new WeakReference<>(null);
     private static WeakReference<View> sSessionCover = new WeakReference<>(null);
     private static boolean sSessionHandedBack;
     private static long sSessionOpenedAt;
-    private static String sPreparing;
     private static Overlay sOverlay;
     private static CircleButton sBatchFab;
+    private static String sLastBatchKey;
     private static boolean sScanScheduled;
     private static long sLastScanAt;
     private static int sTestIdKey = -1;
+
+    private static boolean sTrackingTap;
+    private static float sDownX;
+    private static float sDownY;
+    private static long sDownTime;
+    private static String sLastTappedUri;
+    private static long sLastTappedAt;
+    private static boolean sTapConsumed;
 
     private static final Runnable SCAN = () -> {
         sScanScheduled = false;
@@ -95,7 +124,9 @@ final class ImageViewerTakeover {
     static void onReactResumed(Activity activity) {
         if (activity == null || activity.getWindow() == null) return;
         sActivity = new WeakReference<>(activity);
-        View decor = activity.getWindow().getDecorView();
+        Window window = activity.getWindow();
+        hookWindowTouch(activity, window);
+        View decor = window.getDecorView();
         if (decor != null && !HOOKED.containsKey(decor)) {
             HOOKED.put(decor, Boolean.TRUE);
             ViewTreeObserver vto = decor.getViewTreeObserver();
@@ -114,8 +145,93 @@ final class ImageViewerTakeover {
     private static void scheduleScan(long delayMs) {
         if (sScanScheduled) return;
         sScanScheduled = true;
+        long minInterval = sOverlay != null ? ACTIVE_OVERLAY_SCAN_INTERVAL_MS : MIN_SCAN_INTERVAL_MS;
         long since = SystemClock.uptimeMillis() - sLastScanAt;
-        MAIN.postDelayed(SCAN, Math.max(delayMs, MIN_SCAN_INTERVAL_MS - since));
+        MAIN.postDelayed(SCAN, Math.max(delayMs, minInterval - since));
+    }
+
+    private static void hookWindowTouch(Activity activity, Window window) {
+        if (window == null || HOOKED_WINDOWS.containsKey(window)) return;
+        final Window.Callback orig = window.getCallback();
+        if (orig == null) return;
+        HOOKED_WINDOWS.put(window, Boolean.TRUE);
+        try {
+            Window.Callback proxy = (Window.Callback) Proxy.newProxyInstance(
+                    Window.Callback.class.getClassLoader(),
+                    new Class<?>[] { Window.Callback.class },
+                    (p, method, args) -> {
+                        if ("dispatchTouchEvent".equals(method.getName())
+                                && args != null && args.length == 1 && args[0] instanceof MotionEvent) {
+                            onWindowTouch(activity, (MotionEvent) args[0]);
+                        }
+                        try {
+                            return method.invoke(orig, args);
+                        } catch (InvocationTargetException e) {
+                            throw e.getTargetException();
+                        }
+                    });
+            window.setCallback(proxy);
+        } catch (Throwable t) {
+            Log.w(TAG, "hookWindowTouch failed: " + t);
+        }
+    }
+
+    private static void onWindowTouch(Activity act, MotionEvent ev) {
+        if (sOverlay != null) {
+            sTrackingTap = false;
+            return;
+        }
+        View openCover = sSessionCover.get();
+        if (openCover != null && openCover.isShown()) {
+            sTrackingTap = false;
+            return;
+        }
+        int action = ev.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            sDownX = ev.getRawX();
+            sDownY = ev.getRawY();
+            sDownTime = ev.getEventTime();
+            sTrackingTap = true;
+        } else if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_CANCEL) {
+            sTrackingTap = false;
+        } else if (action == MotionEvent.ACTION_MOVE && sTrackingTap) {
+            int slop = ViewConfiguration.get(act).getScaledTouchSlop();
+            if (Math.hypot(ev.getRawX() - sDownX, ev.getRawY() - sDownY) > slop) {
+                sTrackingTap = false;
+            }
+        } else if (action == MotionEvent.ACTION_UP && sTrackingTap) {
+            sTrackingTap = false;
+            if (ev.getEventTime() - sDownTime < 600L) {
+                View decor = act.getWindow() != null ? act.getWindow().getDecorView() : null;
+                View hit = decor == null ? null : findExpoImageAt(decor, ev.getRawX(), ev.getRawY());
+                String uri = hit == null ? null : sourceUri(hit);
+                if (uri != null && !uri.isEmpty()) {
+                    sLastTappedUri = uri;
+                    sLastTappedAt = SystemClock.uptimeMillis();
+                    sTapConsumed = false;
+                }
+            }
+        }
+    }
+
+    private static View findExpoImageAt(View v, float rawX, float rawY) {
+        if (v == null || !v.isShown() || v.getAlpha() <= 0f || v.getWidth() <= 0 || v.getHeight() <= 0) return null;
+        int[] loc = new int[2];
+        v.getLocationOnScreen(loc);
+        boolean inside = rawX >= loc[0] && rawX < loc[0] + v.getWidth()
+                && rawY >= loc[1] && rawY < loc[1] + v.getHeight();
+        if (!inside) {
+            if (!(v instanceof ViewGroup) || ((ViewGroup) v).getClipChildren()) return null;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = g.getChildCount() - 1; i >= 0; i--) {
+                View hit = findExpoImageAt(g.getChildAt(i), rawX, rawY);
+                if (hit != null) return hit;
+            }
+        }
+        if (inside && EXPO_IMAGE.equals(v.getClass().getName())) return v;
+        return null;
     }
 
     // ---- React tree -------------------------------------------------------------------------------------------
@@ -124,8 +240,14 @@ final class ImageViewerTakeover {
         View root = act.getWindow().getDecorView();
         if (sOverlay != null && (sOverlay.activity != act || !sOverlay.isAttachedToWindow())) {
             // The activity was recreated under the cover (configuration change): start over.
-            sOverlay.image.release();
+            sOverlay.pager.releaseAll();
             sOverlay = null;
+        }
+        if (sOverlay != null) {
+            View cachedCover = sSessionCover.get();
+            if (cachedCover != null && cachedCover.isAttachedToWindow() && cachedCover.isShown()) {
+                return;
+            }
         }
         View cover = findByTestId(act, root, TEST_ID_COVER);
         boolean open = cover != null && cover.isShown();
@@ -134,40 +256,77 @@ final class ImageViewerTakeover {
             dismissBatchFab();
             sSessionCover = new WeakReference<>(null);
             sSessionHandedBack = false;
+            sLastBatchKey = null;
             return;
         }
         if (sSessionCover.get() != cover) {
             sSessionCover = new WeakReference<>(cover);
             sSessionHandedBack = false;
             sSessionOpenedAt = SystemClock.uptimeMillis();
+            sTapConsumed = false;
+            sLastBatchKey = null;
         }
         View viewer = cover.getParent() instanceof View ? (View) cover.getParent() : null;
+        List<GalleryItem> galleryItems = collectGallery(act, viewer);
         if (sOverlay == null) {
-            List<String> openGallery = galleryUris(act, viewer);
-            if (openGallery.size() >= 2) {
+            if (galleryItems.size() >= 2) {
+                List<String> openGallery = urisOf(galleryItems);
                 ensureBatchFab(act, (ViewGroup) root, openGallery);
             } else {
                 dismissBatchFab();
+                sLastBatchKey = null;
             }
         } else {
             dismissBatchFab();
         }
         if (sOverlay != null || sSessionHandedBack) return;
 
-        View current = currentImage(act, viewer != null ? viewer : root);
-        String uri = current == null ? null : sourceUri(current);
-        if (uri == null) return;
-        String key = ImageViewerMath.sourceKey(uri);
-        if (FAILED.containsKey(key)) return;
+        View scope = viewer != null ? viewer : root;
+        BoxCandidate current = currentImageCandidate(act, scope);
+        String boxUri = current != null ? current.uri : null;
+        List<String> gallery = urisOf(galleryItems);
+        float[] centerDists = centerDistancesOf(galleryItems);
+
+        long now = SystemClock.uptimeMillis();
+        long sinceOpen = now - sSessionOpenedAt;
+        String tapped = (!sTapConsumed && sLastTappedUri != null && (now - sLastTappedAt) <= TAP_IDENTITY_TTL_MS)
+                ? sLastTappedUri : null;
+
+        String targetUri;
+        if (tapped != null) {
+            if (boxUri != null && ImageViewerMath.sameIdentity(boxUri, tapped)) {
+                targetUri = tapped;
+            } else if (!gallery.isEmpty() && ImageViewerMath.resolveTargetIndex(gallery, -1, tapped, centerDists) >= 0) {
+                targetUri = tapped;
+            } else if (sinceOpen < TAP_SETTLE_GRACE_MS) {
+                scheduleScan(60L);
+                return;
+            } else {
+                targetUri = boxUri;
+            }
+        } else {
+            if (boxUri == null) return;
+            if (sinceOpen < OPEN_SETTLE_GRACE_MS || Math.abs(current.centerDx) > root.getWidth() * 0.2f) {
+                scheduleScan(60L);
+                return;
+            }
+            targetUri = boxUri;
+        }
+        if (targetUri == null) return;
+
+        String key = ImageViewerMath.sourceKey(targetUri);
+        if (FAILED.containsKey(key)) {
+            sTapConsumed = true;
+            return;
+        }
         ZoomImageView.Source prepared = PREPARED.get(key);
         if (prepared == null) {
-            if (key.equals(sPreparing)) return;
-            sPreparing = key;
+            if (!PREPARING_KEYS.add(key)) return;
             final Context app = act.getApplicationContext();
             IO.execute(() -> {
-                ZoomImageView.Source src = prepare(app, uri, key);
+                ZoomImageView.Source src = prepare(app, targetUri, key);
                 MAIN.post(() -> {
-                    sPreparing = null;
+                    PREPARING_KEYS.remove(key);
                     if (src == null) FAILED.put(key, Boolean.TRUE);
                     else PREPARED.put(key, src);
                     scheduleScan(0L);
@@ -176,105 +335,125 @@ final class ImageViewerTakeover {
             return;
         }
         int screenW = root.getWidth(), screenH = root.getHeight();
-        if (!ImageViewerMath.needsTakeover(prepared.orientedWidth(), prepared.orientedHeight(), screenW, screenH)) return;
+        if (!ImageViewerMath.needsTakeover(prepared.orientedWidth(), prepared.orientedHeight(), screenW, screenH)) {
+            sTapConsumed = true;
+            return;
+        }
 
-        List<String> gallery = galleryUris(act, viewer);
-        int index = selectedIndex(act, viewer, gallery, uri);
-        if (index < 0) {
-            gallery = new ArrayList<>(Arrays.asList(uri));
+        int index = gallery.isEmpty() ? -1 : ImageViewerMath.resolveTargetIndex(gallery, -1, targetUri, centerDists);
+        if (index < 0 || !ImageViewerMath.sameIdentity(gallery.get(index), targetUri)) {
+            gallery = new ArrayList<>(Arrays.asList(targetUri));
             index = 0;
         }
+        sTapConsumed = true;
         Log.i(TAG, "take over " + prepared.width + "x" + prepared.height + " (" + (index + 1) + "/" + gallery.size() + ") "
                 + (SystemClock.uptimeMillis() - sSessionOpenedAt) + "ms after the viewer opened");
         showOverlay(act, (ViewGroup) root, gallery, index, prepared);
     }
 
-    /** The page of the official pager that is on screen: the image-viewer-box nearest the window center. */
-    private static View currentImage(Activity act, View scope) {
+    private static final class BoxCandidate {
+        final View image;
+        final String uri;
+        final float centerDx;
+
+        BoxCandidate(View image, String uri, float centerDx) {
+            this.image = image;
+            this.uri = uri;
+            this.centerDx = centerDx;
+        }
+    }
+
+    private static final class GalleryItem {
+        final View clickable;
+        final String uri;
+        final float stripX;
+        final float centerDist;
+
+        GalleryItem(View clickable, String uri, float stripX, float centerDist) {
+            this.clickable = clickable;
+            this.uri = uri;
+            this.stripX = stripX;
+            this.centerDist = centerDist;
+        }
+    }
+
+    /** The page of the official pager that is on screen: the visible image-viewer-box nearest the horizontal center. */
+    private static BoxCandidate currentImageCandidate(Activity act, View scope) {
         List<View> boxes = new ArrayList<>();
         collectByTestId(act, scope, TEST_ID_BOX, boxes);
-        View best = null;
-        long bestDistance = Long.MAX_VALUE;
-        int[] loc = new int[2];
-        int cx = scope.getRootView().getWidth() / 2, cy = scope.getRootView().getHeight() / 2;
-        for (View box : boxes) {
-            if (!box.isShown()) continue;
-            View image = firstOfClass(box, EXPO_IMAGE);
-            if (image == null) continue;
-            box.getLocationInWindow(loc);
-            long dx = loc[0] + box.getWidth() / 2 - cx, dy = loc[1] + box.getHeight() / 2 - cy;
-            long d = dx * dx + dy * dy;
-            if (d < bestDistance) { bestDistance = d; best = image; }
-        }
-        return best;
-    }
-
-    /** All images of the viewer in strip order (the thumbnail strip), or empty when it is hidden. */
-    private static List<String> galleryUris(Activity act, View viewer) {
-        List<String> out = new ArrayList<>();
-        if (viewer == null) return out;
-        View pager = findByTestId(act, viewer, TEST_ID_PAGER);
-        List<View> thumbs = new ArrayList<>();
-        collectExpoImages(viewer, pager, thumbs);
-        if (thumbs.size() < 2) return out;
-        List<float[]> order = new ArrayList<>();
-        for (int i = 0; i < thumbs.size(); i++) order.add(new float[] { stripOffset(thumbs.get(i)), i });
-        order.sort((a, b) -> Float.compare(a[0], b[0]));
-        for (float[] o : order) {
-            String uri = sourceUri(thumbs.get((int) o[1]));
-            if (uri == null) return new ArrayList<>();
-            out.add(uri);
-        }
-        return out;
-    }
-
-    /**
-     * Position of the shown image in the strip. The same image can sit in the strip twice (every image of the chat
-     * is there), and the official strip keeps the selected thumbnail centered, so among the matches take the one
-     * nearest the middle of the screen.
-     */
-    private static int selectedIndex(Activity act, View viewer, List<String> gallery, String uri) {
-        List<View> thumbs = thumbnailButtons(act, viewer);
-        int best = -1;
+        BoxCandidate best = null;
         float bestDistance = Float.MAX_VALUE;
         int[] loc = new int[2];
-        float mid = viewer == null ? 0f : viewer.getRootView().getWidth() / 2f;
-        for (int i = 0; i < gallery.size(); i++) {
-            if (!gallery.get(i).equals(uri)) continue;
-            float d = Float.MAX_VALUE / 2;
-            if (thumbs.size() == gallery.size()) {
-                thumbs.get(i).getLocationInWindow(loc);
-                d = Math.abs(loc[0] + thumbs.get(i).getWidth() / 2f - mid);
+        int rootW = Math.max(1, scope.getRootView().getWidth());
+        float cx = rootW / 2f;
+        for (View box : boxes) {
+            if (!box.isShown() || box.getWidth() <= 0 || box.getHeight() <= 0) continue;
+            box.getLocationInWindow(loc);
+            if (loc[0] + box.getWidth() <= 0 || loc[0] >= rootW) continue;
+            View image = firstOfClass(box, EXPO_IMAGE);
+            if (image == null) continue;
+            String uri = sourceUri(image);
+            if (uri == null || uri.isEmpty()) continue;
+            float dx = (loc[0] + box.getWidth() / 2f) - cx;
+            float absDx = Math.abs(dx);
+            if (best == null || absDx < bestDistance) {
+                bestDistance = absDx;
+                best = new BoxCandidate(image, uri, dx);
             }
-            if (best < 0 || d < bestDistance) { best = i; bestDistance = d; }
         }
         return best;
     }
 
-    /** Thumbnail buttons of the official strip, in the same order as {@link #galleryUris}. */
-    private static List<View> thumbnailButtons(Activity act, View viewer) {
-        List<View> out = new ArrayList<>();
-        if (viewer == null) return out;
+    private static View currentImage(Activity act, View scope) {
+        BoxCandidate c = currentImageCandidate(act, scope);
+        return c != null ? c.image : null;
+    }
+
+    /** Single-pass collection of strip thumbnails, preserving true visual order (left + translationX). */
+    private static List<GalleryItem> collectGallery(Activity act, View viewer) {
+        List<GalleryItem> items = new ArrayList<>();
+        if (viewer == null) return items;
         View pager = findByTestId(act, viewer, TEST_ID_PAGER);
         List<View> thumbs = new ArrayList<>();
         collectExpoImages(viewer, pager, thumbs);
-        thumbs.sort((a, b) -> Float.compare(stripOffset(a), stripOffset(b)));
+        if (thumbs.size() < 2) return items;
+        int[] loc = new int[2];
+        float mid = viewer.getRootView().getWidth() / 2f;
         for (View t : thumbs) {
+            if (t.getWidth() <= 0 || t.getHeight() <= 0) continue;
+            String uri = sourceUri(t);
+            if (uri == null || uri.isEmpty()) return Collections.emptyList();
             View clickable = t;
             while (clickable != null && !clickable.isClickable() && clickable != viewer) {
                 clickable = clickable.getParent() instanceof View ? (View) clickable.getParent() : null;
             }
-            out.add(clickable != null && clickable != viewer ? clickable : t);
+            View targetBtn = clickable != null && clickable != viewer ? clickable : t;
+            targetBtn.getLocationInWindow(loc);
+            float centerDist = Math.abs(loc[0] + targetBtn.getWidth() / 2f - mid);
+            items.add(new GalleryItem(targetBtn, uri, stripOffset(t), centerDist));
         }
+        items.sort((a, b) -> Float.compare(a.stripX, b.stripX));
+        return items;
+    }
+
+    private static List<String> urisOf(List<GalleryItem> items) {
+        List<String> out = new ArrayList<>(items.size());
+        for (int i = 0; i < items.size(); i++) out.add(items.get(i).uri);
         return out;
     }
 
-    /** Horizontal position inside the scrolling strip (independent of how far the strip is scrolled). */
+    private static float[] centerDistancesOf(List<GalleryItem> items) {
+        float[] dists = new float[items.size()];
+        for (int i = 0; i < items.size(); i++) dists[i] = items.get(i).centerDist;
+        return dists;
+    }
+
+    /** Horizontal position inside the scrolling strip (left + translationX, independent of strip scroll). */
     private static float stripOffset(View v) {
         float x = 0f;
         View cur = v;
         while (cur != null) {
-            x += cur.getLeft();
+            x += cur.getLeft() + cur.getTranslationX();
             if (!(cur.getParent() instanceof View)) break;
             View parent = (View) cur.getParent();
             if (parent.getClass().getName().contains("HorizontalScrollView")) break;
@@ -286,7 +465,7 @@ final class ImageViewerTakeover {
     private static void collectExpoImages(View v, View skip, List<View> out) {
         if (v == null || v == skip) return;
         if (EXPO_IMAGE.equals(v.getClass().getName())) {
-            if (v.isShown()) out.add(v);
+            if (v.isShown() && v.getWidth() > 0 && v.getHeight() > 0) out.add(v);
             return;
         }
         if (v instanceof ViewGroup) {
@@ -397,10 +576,19 @@ final class ImageViewerTakeover {
     }
 
     private static Field field(Class<?> cls, String name) throws NoSuchFieldException {
+        Map<String, Field> perClass = FIELD_CACHE.get(cls);
+        if (perClass == null) {
+            perClass = new ConcurrentHashMap<>();
+            Map<String, Field> existing = FIELD_CACHE.putIfAbsent(cls, perClass);
+            if (existing != null) perClass = existing;
+        }
+        Field cached = perClass.get(name);
+        if (cached != null) return cached;
         for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
             try {
                 Field f = c.getDeclaredField(name);
                 f.setAccessible(true);
+                perClass.put(name, f);
                 return f;
             } catch (NoSuchFieldException ignored) {}
         }
@@ -477,12 +665,17 @@ final class ImageViewerTakeover {
     // ---- Overlay ----------------------------------------------------------------------------------------------
 
     private static void ensureBatchFab(Activity act, ViewGroup decor, List<String> gallery) {
+        String batchKey = gallery.size() + ":" + gallery.get(0) + ":" + gallery.get(gallery.size() - 1);
         if (sBatchFab != null && sBatchFab.getParent() == decor) {
-            final List<String> copy = new ArrayList<>(gallery);
-            sBatchFab.setOnClickListener(v -> BatchImageSaver.showPicker(act, copy));
+            if (!batchKey.equals(sLastBatchKey)) {
+                sLastBatchKey = batchKey;
+                final List<String> copy = new ArrayList<>(gallery);
+                sBatchFab.setOnClickListener(v -> BatchImageSaver.showPicker(act, copy));
+            }
             return;
         }
         dismissBatchFab();
+        sLastBatchKey = batchKey;
         CircleButton fab = new CircleButton(act, CircleButton.BATCH_DOWNLOAD);
         fab.setContentDescription(Localize.t(act, "批量保存到相册", "Batch save to gallery"));
         final List<String> copy = new ArrayList<>(gallery);
@@ -500,6 +693,7 @@ final class ImageViewerTakeover {
     private static void dismissBatchFab() {
         CircleButton fab = sBatchFab;
         sBatchFab = null;
+        sLastBatchKey = null;
         if (fab != null) removeFromParent(fab);
     }
 
@@ -511,14 +705,14 @@ final class ImageViewerTakeover {
         overlay.setAlpha(0f);
         overlay.animate().alpha(1f).setDuration(140).start();
         overlay.requestFocus();
-        overlay.show(index, first);
+        overlay.bindInitial(index, first);
     }
 
     private static void dismissOverlay(boolean animate) {
         final Overlay overlay = sOverlay;
         sOverlay = null;
         if (overlay == null) return;
-        overlay.image.release();
+        overlay.pager.releaseAll();
         if (!animate) {
             removeFromParent(overlay);
             return;
@@ -545,7 +739,7 @@ final class ImageViewerTakeover {
      * More: give this viewing session back to the official viewer, on the same image, and open its own menu
      * (Forward / Share / Save need React Native).
      */
-    private static void handBack(Activity act, int index) {
+    private static void handBack(Activity act, int index, String currentUri) {
         sSessionHandedBack = true;
         dismissOverlay(false);
         View cover = sSessionCover.get();
@@ -564,22 +758,24 @@ final class ImageViewerTakeover {
             if (more != null && buttons.size() >= 2) tap(act, more);
         };
         Runnable selectAndOpen = () -> {
-            List<View> thumbs = thumbnailButtons(act, viewer);
-            List<String> uris = galleryUris(act, viewer);
-            if (thumbs.size() > index && thumbs.size() > 1 && uris.size() == thumbs.size()) {
-                final String target = uris.get(index);
+            List<GalleryItem> items = collectGallery(act, viewer);
+            List<String> uris = urisOf(items);
+            int targetIdx = ImageViewerMath.resolveTargetIndex(uris, index, currentUri, centerDistancesOf(items));
+            if (targetIdx >= 0 && items.size() > 1) {
+                final String target = uris.get(targetIdx);
                 View now = currentImage(act, viewer);
-                if (now != null && target.equals(sourceUri(now))) {
+                if (now != null && ImageViewerMath.sameIdentity(target, sourceUri(now))) {
                     openMenu.run();
                     return;
                 }
-                tap(act, thumbs.get(index));
+                tap(act, items.get(targetIdx).clickable);
                 // Open the menu once the official pager shows that image (its menu acts on the current one).
                 final long deadline = SystemClock.uptimeMillis() + 2000;
                 MAIN.postDelayed(new Runnable() {
                     @Override public void run() {
                         View cur = currentImage(act, viewer);
-                        if ((cur != null && target.equals(sourceUri(cur))) || SystemClock.uptimeMillis() > deadline) {
+                        if ((cur != null && ImageViewerMath.sameIdentity(target, sourceUri(cur)))
+                                || SystemClock.uptimeMillis() > deadline) {
                             MAIN.postDelayed(openMenu, 250);
                         } else {
                             MAIN.postDelayed(this, 100);
@@ -626,11 +822,404 @@ final class ImageViewerTakeover {
         }, 60);
     }
 
-    /** Full-screen black cover: the zoomable image and a close / counter / more bar like the official one. */
-    private static final class Overlay extends FrameLayout implements ZoomImageView.LoadListener {
+    /** Reusable 3-slot horizontal image pager: zero view reconstruction across swipes and neighbor prefetching. */
+    private static final class ImagePagerView extends FrameLayout {
+        final Overlay owner;
+        final List<String> gallery;
+        final ZoomImageView[] slots = new ZoomImageView[3];
+        final int[] slotIndices = new int[] { -1, -1, -1 };
+        final String[] slotUris = new String[3];
+        final int touchSlop;
+        final int minFlingVel;
+
+        int currentIndex;
+        float dragOffsetPx;
+        boolean dragging;
+        boolean animating;
+        ValueAnimator settleAnimator;
+        VelocityTracker velocityTracker;
+        int activePointerId = MotionEvent.INVALID_POINTER_ID;
+        float downX;
+        float downY;
+        float lastX;
+
+        ImagePagerView(Overlay owner, List<String> gallery, int initialIndex) {
+            super(owner.getContext());
+            this.owner = owner;
+            this.gallery = gallery;
+            this.currentIndex = ImageViewerMath.clampPageIndex(initialIndex, gallery.size());
+            ViewConfiguration vc = ViewConfiguration.get(owner.getContext());
+            this.touchSlop = vc.getScaledTouchSlop();
+            this.minFlingVel = vc.getScaledMinimumFlingVelocity();
+
+            for (int k = 0; k < 3; k++) {
+                final ZoomImageView v = new ZoomImageView(owner.getContext());
+                v.setListener(new ZoomImageView.LoadListener() {
+                    @Override public void onLoaded(boolean ok) {
+                        if (v == slots[1]) owner.onLoaded(ok);
+                    }
+
+                    @Override public void onSingleTap() {
+                        if (v == slots[1]) owner.onSingleTap();
+                    }
+
+                    @Override public void onPage(int direction) {
+                        if (v == slots[1]) animateToDelta(direction);
+                    }
+                });
+                slots[k] = v;
+                addView(v, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+            }
+        }
+
+        void bindInitial(int index, ZoomImageView.Source first) {
+            currentIndex = ImageViewerMath.clampPageIndex(index, gallery.size());
+            dragOffsetPx = 0f;
+            bindSlot(1, currentIndex, first);
+            bindSlot(0, currentIndex - 1, null);
+            bindSlot(2, currentIndex + 1, null);
+            applyTranslations();
+            prefetchNeighbors(currentIndex);
+        }
+
+        void releaseAll() {
+            if (settleAnimator != null) settleAnimator.cancel();
+            recycleVelocityTracker();
+            for (ZoomImageView s : slots) s.release();
+        }
+
+        @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            applyTranslations();
+        }
+
+        private int slotOf(ZoomImageView view) {
+            for (int k = 0; k < 3; k++) {
+                if (slots[k] == view) return k;
+            }
+            return -1;
+        }
+
+        private void applyTranslations() {
+            int w = getWidth();
+            if (w <= 0) w = getResources().getDisplayMetrics().widthPixels;
+            float t0 = dragOffsetPx - w;
+            float t1 = dragOffsetPx;
+            float t2 = dragOffsetPx + w;
+            slots[0].setTranslationX(t0);
+            slots[1].setTranslationX(t1);
+            slots[2].setTranslationX(t2);
+            slots[0].setVisibility(slotIndices[0] >= 0 && t0 + w > 0.5f ? VISIBLE : INVISIBLE);
+            slots[1].setVisibility(slotIndices[1] >= 0 ? VISIBLE : INVISIBLE);
+            slots[2].setVisibility(slotIndices[2] >= 0 && t2 < w - 0.5f ? VISIBLE : INVISIBLE);
+        }
+
+        private void setAllPagingActive(boolean active) {
+            for (ZoomImageView s : slots) s.setPagingActive(active);
+        }
+
+        private void bindSlot(int slotPos, int targetIdx, ZoomImageView.Source prePrepared) {
+            final ZoomImageView targetView = slots[slotPos];
+            if (targetIdx < 0 || targetIdx >= gallery.size()) {
+                slotIndices[slotPos] = -1;
+                slotUris[slotPos] = null;
+                targetView.setSource(null);
+                targetView.setVisibility(INVISIBLE);
+                return;
+            }
+            final String uri = gallery.get(targetIdx);
+            if (slotIndices[slotPos] == targetIdx
+                    && ImageViewerMath.sameIdentity(uri, slotUris[slotPos])
+                    && targetView.getSource() != null) {
+                targetView.setVisibility(VISIBLE);
+                if (slotPos == 1 && targetView.isLoaded()) owner.onLoaded(true);
+                return;
+            }
+            slotIndices[slotPos] = targetIdx;
+            slotUris[slotPos] = uri;
+            applyTranslations();
+
+            if (prePrepared != null) {
+                targetView.setSource(prePrepared);
+                if (slotPos == 1 && !targetView.isLoaded()) owner.onLoadStarted();
+                return;
+            }
+            final String key = ImageViewerMath.sourceKey(uri);
+            ZoomImageView.Source known = PREPARED.get(key);
+            if (known != null) {
+                targetView.setSource(known);
+                if (slotPos == 1 && !targetView.isLoaded()) owner.onLoadStarted();
+                return;
+            }
+            targetView.setSource(null);
+            if (slotPos == 1) owner.onLoadStarted();
+            if (FAILED.containsKey(key)) {
+                if (slotPos == 1) owner.onLoaded(false);
+                return;
+            }
+            final Context app = owner.activity.getApplicationContext();
+            IO.execute(() -> {
+                ZoomImageView.Source src = prepare(app, uri, key);
+                MAIN.post(() -> {
+                    if (src != null) PREPARED.put(key, src);
+                    else FAILED.put(key, Boolean.TRUE);
+                    int curSlot = slotOf(targetView);
+                    if (sOverlay != owner || curSlot < 0 || slotIndices[curSlot] != targetIdx
+                            || !ImageViewerMath.sameIdentity(slotUris[curSlot], uri)) {
+                        return;
+                    }
+                    if (src == null) {
+                        if (curSlot == 1) owner.onLoaded(false);
+                    } else {
+                        targetView.setSource(src);
+                    }
+                });
+            });
+        }
+
+        private void prefetchNeighbors(int centerIndex) {
+            final int viewW = Math.max(1, getWidth() > 0 ? getWidth() : getResources().getDisplayMetrics().widthPixels);
+            final int viewH = Math.max(1, getHeight() > 0 ? getHeight() : getResources().getDisplayMetrics().heightPixels);
+            final Context app = owner.activity.getApplicationContext();
+            for (int offset : new int[] { -1, 1, -2, 2 }) {
+                int idx = centerIndex + offset;
+                if (idx < 0 || idx >= gallery.size()) continue;
+                final String uri = gallery.get(idx);
+                final String key = ImageViewerMath.sourceKey(uri);
+                ZoomImageView.Source known = PREPARED.get(key);
+                if (known != null) {
+                    if (Math.abs(offset) == 1) ZoomImageView.prefetchBase(known, viewW, viewH);
+                    continue;
+                }
+                if (FAILED.containsKey(key) || !PREPARING_KEYS.add(key)) continue;
+                final boolean decodeBase = Math.abs(offset) == 1;
+                IO.execute(() -> {
+                    ZoomImageView.Source src = prepare(app, uri, key);
+                    PREPARING_KEYS.remove(key);
+                    if (src != null) {
+                        PREPARED.put(key, src);
+                        if (decodeBase) ZoomImageView.prefetchBase(src, viewW, viewH);
+                    } else {
+                        FAILED.put(key, Boolean.TRUE);
+                    }
+                });
+            }
+        }
+
+        void animateToDelta(int direction) {
+            if (animating || dragging) return;
+            int next = currentIndex + direction;
+            if (next < 0 || next >= gallery.size()) return;
+            finishDragWithAnimation(direction);
+        }
+
+        @Override public boolean onInterceptTouchEvent(MotionEvent ev) {
+            if (gallery.size() <= 1) return false;
+            if (animating) return true;
+            if (ev.getPointerCount() > 1 || slots[1].isScaling()) {
+                if (dragging) finishDragWithAnimation(0);
+                return false;
+            }
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    activePointerId = ev.getPointerId(0);
+                    downX = lastX = ev.getX();
+                    downY = ev.getY();
+                    dragging = false;
+                    recycleVelocityTracker();
+                    velocityTracker = VelocityTracker.obtain();
+                    velocityTracker.addMovement(ev);
+                    break;
+                case MotionEvent.ACTION_MOVE: {
+                    if (activePointerId == MotionEvent.INVALID_POINTER_ID) break;
+                    int pIdx = ev.findPointerIndex(activePointerId);
+                    if (pIdx < 0) break;
+                    if (velocityTracker != null) velocityTracker.addMovement(ev);
+                    float x = ev.getX(pIdx), y = ev.getY(pIdx);
+                    float dx = x - downX, dy = y - downY;
+                    if (Math.abs(dx) > touchSlop && Math.abs(dx) > Math.abs(dy) * 1.25f) {
+                        int panDir = dx < 0 ? 1 : -1;
+                        if (!slots[1].canPan(panDir)) {
+                            dragging = true;
+                            lastX = x;
+                            setAllPagingActive(true);
+                            return true;
+                        }
+                    }
+                    break;
+                }
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    dragging = false;
+                    activePointerId = MotionEvent.INVALID_POINTER_ID;
+                    recycleVelocityTracker();
+                    break;
+                default:
+                    break;
+            }
+            return dragging;
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent ev) {
+            if (gallery.size() <= 1) return super.onTouchEvent(ev);
+            if (velocityTracker == null) velocityTracker = VelocityTracker.obtain();
+            velocityTracker.addMovement(ev);
+
+            if (ev.getPointerCount() > 1 || slots[1].isScaling()) {
+                if (dragging) finishDragWithAnimation(0);
+                return false;
+            }
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    if (animating && settleAnimator != null) settleAnimator.cancel();
+                    activePointerId = ev.getPointerId(0);
+                    downX = lastX = ev.getX();
+                    downY = ev.getY();
+                    return true;
+                case MotionEvent.ACTION_MOVE: {
+                    if (activePointerId == MotionEvent.INVALID_POINTER_ID) activePointerId = ev.getPointerId(0);
+                    int pIdx = ev.findPointerIndex(activePointerId);
+                    if (pIdx < 0) break;
+                    float x = ev.getX(pIdx);
+                    if (!dragging) {
+                        float dx = x - downX, dy = ev.getY(pIdx) - downY;
+                        if (Math.abs(dx) > touchSlop && Math.abs(dx) > Math.abs(dy) * 1.25f) {
+                            int panDir = dx < 0 ? 1 : -1;
+                            if (!slots[1].canPan(panDir)) {
+                                dragging = true;
+                                lastX = x;
+                                setAllPagingActive(true);
+                            }
+                        }
+                    }
+                    if (dragging) {
+                        float step = x - lastX;
+                        lastX = x;
+                        float next = dragOffsetPx + step;
+                        if ((currentIndex == 0 && next > 0f) || (currentIndex == gallery.size() - 1 && next < 0f)) {
+                            next = dragOffsetPx + step * 0.25f;
+                        }
+                        dragOffsetPx = next;
+                        applyTranslations();
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP: {
+                    if (dragging) {
+                        velocityTracker.computeCurrentVelocity(1000);
+                        float vx = activePointerId == MotionEvent.INVALID_POINTER_ID
+                                ? 0f : velocityTracker.getXVelocity(activePointerId);
+                        int w = Math.max(1, getWidth());
+                        int delta = 0;
+                        if (dragOffsetPx < 0f && currentIndex < gallery.size() - 1
+                                && ImageViewerMath.isSwipeCommit(dragOffsetPx, vx, w, minFlingVel, touchSlop)) {
+                            delta = 1;
+                        } else if (dragOffsetPx > 0f && currentIndex > 0
+                                && ImageViewerMath.isSwipeCommit(dragOffsetPx, vx, w, minFlingVel, touchSlop)) {
+                            delta = -1;
+                        }
+                        finishDragWithAnimation(delta);
+                    }
+                    activePointerId = MotionEvent.INVALID_POINTER_ID;
+                    return true;
+                }
+                case MotionEvent.ACTION_CANCEL:
+                    if (dragging) finishDragWithAnimation(0);
+                    activePointerId = MotionEvent.INVALID_POINTER_ID;
+                    return true;
+                default:
+                    break;
+            }
+            return super.onTouchEvent(ev);
+        }
+
+        private void finishDragWithAnimation(final int delta) {
+            dragging = false;
+            recycleVelocityTracker();
+            if (settleAnimator != null) settleAnimator.cancel();
+            int w = Math.max(1, getWidth() > 0 ? getWidth() : getResources().getDisplayMetrics().widthPixels);
+            float targetOffset = delta == 0 ? 0f : (-delta * (float) w);
+            animating = true;
+            setAllPagingActive(true);
+            settleAnimator = ValueAnimator.ofFloat(dragOffsetPx, targetOffset);
+            settleAnimator.setDuration(180);
+            settleAnimator.setInterpolator(new DecelerateInterpolator());
+            settleAnimator.addUpdateListener(a -> {
+                dragOffsetPx = (float) a.getAnimatedValue();
+                applyTranslations();
+            });
+            settleAnimator.addListener(new AnimatorListenerAdapter() {
+                private boolean cancelled;
+
+                @Override public void onAnimationCancel(Animator animation) {
+                    cancelled = true;
+                    animating = false;
+                    setAllPagingActive(false);
+                }
+
+                @Override public void onAnimationEnd(Animator animation) {
+                    if (cancelled) return;
+                    animating = false;
+                    setAllPagingActive(false);
+                    if (delta != 0) {
+                        commitPageRotation(delta);
+                    } else {
+                        dragOffsetPx = 0f;
+                        applyTranslations();
+                    }
+                }
+            });
+            settleAnimator.start();
+        }
+
+        private void commitPageRotation(int delta) {
+            int nextIndex = currentIndex + delta;
+            if (nextIndex < 0 || nextIndex >= gallery.size()) {
+                dragOffsetPx = 0f;
+                applyTranslations();
+                return;
+            }
+            ZoomImageView oldPrev = slots[0];
+            ZoomImageView oldCurr = slots[1];
+            ZoomImageView oldNext = slots[2];
+            oldCurr.resetZoom();
+
+            if (delta > 0) {
+                slots[0] = oldCurr; slotIndices[0] = slotIndices[1]; slotUris[0] = slotUris[1];
+                slots[1] = oldNext; slotIndices[1] = slotIndices[2]; slotUris[1] = slotUris[2];
+                slots[2] = oldPrev; slotIndices[2] = -1; slotUris[2] = null;
+                currentIndex = nextIndex;
+                dragOffsetPx = 0f;
+                applyTranslations();
+                bindSlot(2, currentIndex + 1, null);
+            } else {
+                slots[2] = oldCurr; slotIndices[2] = slotIndices[1]; slotUris[2] = slotUris[1];
+                slots[1] = oldPrev; slotIndices[1] = slotIndices[0]; slotUris[1] = slotUris[0];
+                slots[0] = oldNext; slotIndices[0] = -1; slotUris[0] = null;
+                currentIndex = nextIndex;
+                dragOffsetPx = 0f;
+                applyTranslations();
+                bindSlot(0, currentIndex - 1, null);
+            }
+            if (slots[1].isLoaded()) owner.onLoaded(true);
+            else owner.onLoadStarted();
+            owner.onPageChanged(currentIndex);
+            prefetchNeighbors(currentIndex);
+        }
+
+        private void recycleVelocityTracker() {
+            if (velocityTracker != null) {
+                velocityTracker.recycle();
+                velocityTracker = null;
+            }
+        }
+    }
+
+    /** Full-screen black cover: the reusable pager and a close / counter / more bar like the official one. */
+    private static final class Overlay extends FrameLayout {
         final Activity activity;
         final List<String> gallery;
-        final ZoomImageView image;
+        final ImagePagerView pager;
         final View chrome;
         final TextView counter;
         final ProgressBar spinner;
@@ -649,9 +1238,8 @@ final class ImageViewerTakeover {
             setFocusableInTouchMode(true);
             setTag("rokbot-image-viewer");
 
-            image = new ZoomImageView(act);
-            image.setListener(this);
-            addView(image, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+            pager = new ImagePagerView(this, gallery, index);
+            addView(pager, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
             spinner = new ProgressBar(act);
             spinner.setIndeterminate(true);
@@ -676,7 +1264,7 @@ final class ImageViewerTakeover {
 
             CircleButton more = new CircleButton(act, CircleButton.MORE);
             more.setContentDescription(Localize.t(act, "更多", "More"));
-            more.setOnClickListener(v -> handBack(activity, this.index));
+            more.setOnClickListener(v -> handBack(activity, this.index, currentUri()));
             LayoutParams ml = new LayoutParams(dp(44), dp(44), Gravity.END | Gravity.TOP);
             ml.rightMargin = dp(18);
             ml.topMargin = top;
@@ -709,54 +1297,36 @@ final class ImageViewerTakeover {
             bar.setClickable(false);
         }
 
-        void show(int i, ZoomImageView.Source prepared) {
+        String currentUri() {
+            return (index >= 0 && index < gallery.size()) ? gallery.get(index) : null;
+        }
+
+        void bindInitial(int i, ZoomImageView.Source prepared) {
+            onPageChanged(i);
+            onLoadStarted();
+            pager.bindInitial(i, prepared);
+        }
+
+        void onPageChanged(int i) {
             index = i;
             counter.setText((i + 1) + " / " + gallery.size());
             counter.setVisibility(gallery.size() > 1 ? VISIBLE : GONE);
-            error.setVisibility(GONE);
-            spinner.setVisibility(VISIBLE);
-            if (prepared != null) {
-                image.setSource(prepared);
-                return;
-            }
-            image.setSource(null);
-            final String uri = gallery.get(i);
-            final String key = ImageViewerMath.sourceKey(uri);
-            ZoomImageView.Source known = PREPARED.get(key);
-            if (known != null) {
-                image.setSource(known);
-                return;
-            }
-            final Context app = activity.getApplicationContext();
-            IO.execute(() -> {
-                ZoomImageView.Source src = prepare(app, uri, key);
-                MAIN.post(() -> {
-                    if (src != null) PREPARED.put(key, src);
-                    if (sOverlay != this || index != i) return;
-                    if (src == null) onLoaded(false);
-                    else image.setSource(src);
-                });
-            });
         }
 
-        @Override public void onLoaded(boolean ok) {
+        void onLoadStarted() {
+            error.setVisibility(GONE);
+            spinner.setVisibility(VISIBLE);
+        }
+
+        void onLoaded(boolean ok) {
             spinner.setVisibility(GONE);
             error.setVisibility(ok ? GONE : VISIBLE);
         }
 
-        @Override public void onSingleTap() {
+        void onSingleTap() {
             chromeShown = !chromeShown;
             chrome.animate().alpha(chromeShown ? 1f : 0f).setDuration(150).start();
             for (int i = 0; i < ((ViewGroup) chrome).getChildCount(); i++) ((ViewGroup) chrome).getChildAt(i).setEnabled(chromeShown);
-        }
-
-        @Override public void onPage(int direction) {
-            int next = index + direction;
-            if (next < 0 || next >= gallery.size()) return;
-            image.setTranslationX(direction * getWidth() * 0.25f);
-            image.setAlpha(0f);
-            image.animate().translationX(0f).alpha(1f).setDuration(180).start();
-            show(next, null);
         }
 
         @Override public boolean dispatchKeyEvent(KeyEvent event) {

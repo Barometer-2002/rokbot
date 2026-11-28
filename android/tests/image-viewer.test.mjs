@@ -86,6 +86,60 @@ public class ImageViewerMathHarness {
         StringBuilder hex = new StringBuilder();
         for (byte b : MessageDigest.getInstance("SHA-256").digest(bytes)) hex.append(String.format("%02x", b));
         out("b64", bytes.length, hex);
+
+        // Identity normalization & relocation
+        out("canon",
+            ImageViewerMath.canonicalIdentity("/data/agents/a/img1.png"),
+            ImageViewerMath.canonicalIdentity("file:///data/agents/a/img1.png"),
+            ImageViewerMath.canonicalIdentity("file://localhost/data/agents//a/img1.png#frag"),
+            ImageViewerMath.sameIdentity("/data/agents/a/img1.png", "file:///data/agents/a/img1.png"),
+            ImageViewerMath.sameIdentity("data:image/png;base64,AAA", "data:image/png;base64,BBB"),
+            ImageViewerMath.sameIdentity("", ""));
+
+        java.util.List<String> shiftedGallery = java.util.Arrays.asList(
+            "file:///data/agents/new0.png",
+            "file:///data/agents/img0.png",
+            "file:///data/agents/img1.png",
+            "file:///data/agents/img2.png"
+        );
+        // Normal index match
+        out("resolve_hit", ImageViewerMath.resolveTargetIndex(shiftedGallery, 2, "file:///data/agents/img1.png", null));
+        // Head insertion shifted index 1 -> 2 (stale index 1 now holds img0, must relocate to 2 by identity)
+        out("resolve_shift", ImageViewerMath.resolveTargetIndex(shiftedGallery, 1, "/data/agents/img1.png", null));
+        // Out-of-bounds stale index -> relocate by identity
+        out("resolve_oob", ImageViewerMath.resolveTargetIndex(shiftedGallery, 9, "file:///data/agents/img2.png", null));
+        // Target deleted from refreshed list -> -1 (never return wrong image at stale index)
+        out("resolve_deleted", ImageViewerMath.resolveTargetIndex(shiftedGallery, 1, "file:///data/agents/removed.png", null));
+        // Duplicate URI disambiguation by centerDistances and by nearest preferredIndex
+        java.util.List<String> dupGallery = java.util.Arrays.asList(
+            "file:///data/agents/a.png",
+            "file:///data/agents/b.png",
+            "file:///data/agents/a.png",
+            "file:///data/agents/c.png"
+        );
+        out("resolve_dup_dist", ImageViewerMath.resolveTargetIndex(dupGallery, -1, "file:///data/agents/a.png", new float[] { 420f, 180f, 12f, 360f }));
+        out("resolve_dup_near", ImageViewerMath.resolveTargetIndex(dupGallery, 3, "file:///data/agents/a.png", null));
+
+        // Display base subsampling (1080x2400 viewport, rotated and unrotated)
+        out("disp_base_tall", ImageViewerMath.displayBaseSampleSize(1100, 10005, 1080, 2400, 0));
+        out("disp_base_12mp", ImageViewerMath.displayBaseSampleSize(4000, 3000, 1080, 2400, 0));
+        out("disp_base_rot90", ImageViewerMath.displayBaseSampleSize(4000, 3000, 1080, 2400, 90));
+        out("disp_base_rot90_720p", ImageViewerMath.displayBaseSampleSize(4000, 3000, 720, 1280, 90));
+        out("disp_base_small", ImageViewerMath.displayBaseSampleSize(480, 320, 1080, 2400, 0));
+        out("disp_base_huge", ImageViewerMath.displayBaseSampleSize(12000, 9000, 1080, 2400, 0));
+
+        // Pager helpers
+        out("clamp_page",
+            ImageViewerMath.clampPageIndex(-1, 4),
+            ImageViewerMath.clampPageIndex(2, 4),
+            ImageViewerMath.clampPageIndex(9, 4),
+            ImageViewerMath.clampPageIndex(0, 0));
+        out("swipe_commit",
+            ImageViewerMath.isSwipeCommit(-350f, -100f, 1080, 200f, 24f),
+            ImageViewerMath.isSwipeCommit(-120f, -800f, 1080, 200f, 24f),
+            ImageViewerMath.isSwipeCommit(-120f, 800f, 1080, 200f, 24f),
+            ImageViewerMath.isSwipeCommit(-120f, -50f, 1080, 200f, 24f));
+
         System.out.println("IMAGE_VIEWER_MATH_OK");
     }
 }
@@ -157,6 +211,34 @@ public class ImageViewerMathHarness {
     const [, length, sha] = row('b64');
     assert.equal(num(length), payload.length);
     assert.equal(sha, (await import('node:crypto')).createHash('sha256').update(payload).digest('hex'));
+
+    // Identity normalization & relocation assertions
+    assert.deepEqual(row('canon').slice(1), [
+      'file:///data/agents/a/img1.png',
+      'file:///data/agents/a/img1.png',
+      'file:///data/agents/a/img1.png',
+      'true',
+      'false',
+      'false',
+    ]);
+    assert.equal(row('resolve_hit')[1], '2');
+    assert.equal(row('resolve_shift')[1], '2');
+    assert.equal(row('resolve_oob')[1], '3');
+    assert.equal(row('resolve_deleted')[1], '-1');
+    assert.equal(row('resolve_dup_dist')[1], '2');
+    assert.equal(row('resolve_dup_near')[1], '2');
+
+    // Display base subsampling assertions
+    assert.equal(row('disp_base_tall')[1], '4');
+    assert.equal(row('disp_base_12mp')[1], '2');
+    assert.equal(row('disp_base_rot90')[1], '2');
+    assert.equal(row('disp_base_rot90_720p')[1], '4');
+    assert.equal(row('disp_base_small')[1], '1');
+    assert.ok(num(row('disp_base_huge')[1]) >= 8);
+
+    // Pager helpers
+    assert.deepEqual(row('clamp_page').slice(1), ['0', '2', '3', '-1']);
+    assert.deepEqual(row('swipe_commit').slice(1), ['true', 'true', 'false', 'false']);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -183,12 +265,26 @@ test('Image viewer wiring: React activities only, nothing inserted into React Na
   // Close goes through Back (React Native closes its viewer); More hands the session back and opens its menu.
   assert.match(takeover, /act\.onBackPressed\(\)/);
   assert.match(takeover, /sSessionHandedBack = true;\s*dismissOverlay\(false\)/);
+  // Perf & identity wiring: 3-slot reusable pager, identity resolution, translationX ordering, neighbor prefetch.
+  assert.match(takeover, /class ImagePagerView extends FrameLayout/);
+  assert.match(takeover, /slots = new ZoomImageView\[3\]/);
+  assert.match(takeover, /ImageViewerMath\.resolveTargetIndex\(/);
+  assert.match(takeover, /ImageViewerMath\.sameIdentity\(/);
+  assert.match(takeover, /setPagingActive\(/);
+  assert.match(takeover, /ZoomImageView\.prefetchBase\(/);
+  assert.match(takeover, /getTranslationX\(\)/);
+  assert.doesNotMatch(takeover, /LAYER_TYPE_SOFTWARE/);
 
   const view = read('ZoomImageView.java');
   assert.match(view, /BitmapRegionDecoder\.newInstance\(next\.path, false\)/);
   assert.match(view, /decoder\.decodeRegion\(region, o\)/);
   assert.match(view, /new ScaleGestureDetector\(/);
   assert.match(view, /onDoubleTap\(MotionEvent e\)/);
+  assert.match(view, /BASE_CACHE = new LruCache/);
+  assert.match(view, /displayBaseSampleSize\(/);
+  assert.match(view, /drawBitmap\(base, drawMatrix, paint\)/);
+  assert.doesNotMatch(view, /evictTiles\(/);
+  assert.doesNotMatch(view, /LAYER_TYPE_SOFTWARE/);
 });
 
 test('Image viewer classes are in the shipped companion dex', () => {
