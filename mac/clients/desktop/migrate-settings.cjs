@@ -67,7 +67,7 @@
   }
   function start() {
     new MutationObserver(mutations => {
-      if (mutations.every(m => m.target instanceof Element && m.target.closest('[data-rokbot-migrate-settings]'))) return;
+      if (mutations.every(m => m.target instanceof Element && (m.target.closest('[data-rokbot-migrate-settings]') || m.target.closest('.rokbot-settings-nav-host')))) return;
       ensureMounted();
     }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-selected', 'aria-current', 'data-active'] });
     ensureMounted();
