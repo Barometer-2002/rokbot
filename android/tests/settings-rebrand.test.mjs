@@ -14,21 +14,23 @@ import { entryBytes, readZip } from '../patchers/signing.mjs';
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
-function resolveXapk() {
-  if (process.env.ROKBOT_ANDROID_TEST_XAPK !== undefined) {
-    const p = process.env.ROKBOT_ANDROID_TEST_XAPK.trim();
+function resolveXapk(filename = 'grok-bot-1.26.0.xapk', envVar = 'ROKBOT_ANDROID_TEST_XAPK') {
+  if (process.env[envVar] !== undefined) {
+    const p = process.env[envVar].trim();
     return p && fs.existsSync(p) ? p : null;
   }
   return [
-    path.join(PROJECT_ROOT, 'inputs/android/grok-bot-1.26.0.xapk'),
-    '/Volumes/ORICO/grokbot/inputs/android/grok-bot-1.26.0.xapk',
+    path.join(PROJECT_ROOT, 'inputs/android', filename),
+    path.resolve(PROJECT_ROOT, '../rokbot/inputs/android', filename),
+    path.join('/Volumes/ORICO/grokbot/inputs/android', filename),
   ].find(p => fs.existsSync(p)) || null;
 }
 
-const XAPK = resolveXapk();
+const XAPK = resolveXapk('grok-bot-1.26.0.xapk', 'ROKBOT_ANDROID_TEST_XAPK');
+const XAPK_127 = resolveXapk('grok-bot-1.27.0.xapk', 'ROKBOT_ANDROID_TEST_XAPK_127');
 
-function loadOfficialBundle() {
-  const xapk = readZip(fs.readFileSync(XAPK));
+function loadOfficialBundle(xapkPath = XAPK) {
+  const xapk = readZip(fs.readFileSync(xapkPath));
   const base = readZip(entryBytes(xapk.entries.find(e => e.name === 'ai.x.grok.bot.apk')));
   return entryBytes(base.entries.find(e => e.name === 'assets/index.android.bundle'));
 }
@@ -158,5 +160,80 @@ test(
     const runtime = synthesizeHermesBytecode(paired.gatewayTemplateHbc, meta, 'http://10.0.2.2:18080', 'tok');
     assert.ok(footerOk(runtime));
     assert.deepEqual([...runtime.subarray(30976710, 30976718)], [0x94, 0x0a, 0xaf, 0xb6, 0x02, 0x00, 0x00, 0x7e]);
+  }
+);
+
+test(
+  'Settings rebrand: real 1.27.0 (3283) bundle applies rebrand, connection entry, rokbot section, bell, and list sort',
+  { skip: !XAPK_127 && 'Official grok-bot-1.27.0.xapk not found; set ROKBOT_ANDROID_TEST_XAPK_127' },
+  () => {
+    const orig = loadOfficialBundle(XAPK_127);
+    const plain = patchHermesBundleSafely(orig, { rebrandSettings: false, versionCode: 3283 });
+    const unpaired = patchHermesBundleSafely(orig, { versionCode: 3283 });
+    assert.equal(plain.mode, 'bytepatch-unpaired');
+    assert.equal(unpaired.mode, 'bytepatch-unpaired');
+    assert.equal(unpaired.settingsRebrand.applied, true, unpaired.settingsRebrand.reason);
+    assert.equal(unpaired.settingsRebrand.edits.length, 6);
+    assert.ok(footerOk(unpaired.buffer));
+
+    const rebrandOnly = applySettingsRebrand(plain.buffer);
+    assert.equal(rebrandOnly.applied, true, rebrandOnly.reason);
+    const withConnection = applyConnectionEntry(rebrandOnly.buffer);
+    assert.equal(withConnection.applied, true, withConnection.reason);
+    const withMenu = applySettingsMenu(withConnection.buffer);
+    assert.equal(withMenu.applied, true, withMenu.reason);
+    assert.ok(unpaired.buffer.equals(withMenu.buffer), '1.27 unpaired = rebrand + connection entry + rokbot section');
+    assert.equal(unpaired.settingsRebrand.connectionEntry.applied, true);
+    assert.equal(unpaired.settingsRebrand.settingsMenu.applied, true);
+
+    // 1.27 AboutBlock +1017 title literal points at 416417, AboutBlock +1194 OTA note disabled,
+    // SettingsSheet +2969 link group skipped, +3700 feedback group rebuilt, donor 6YgCQb -> "rokbot".
+    const settingsOff = 34113089;
+    const aboutOff = 34119839;
+    assert.deepEqual([...unpaired.buffer.subarray(settingsOff + 2969, settingsOff + 2977)], [0x94, 0x0a, 0xaf, 0xb6, 0x02, 0x00, 0x00, 0x7e]);
+    assert.deepEqual([...rebrandOnly.buffer.subarray(settingsOff + 3700, settingsOff + 3703)], [0xb0, 0x63, 0x1f]);
+    assert.deepEqual([...unpaired.buffer.subarray(settingsOff + 3700, settingsOff + 3703)], [0xb0, 0x63, 0x13]);
+    assert.deepEqual([...unpaired.buffer.subarray(aboutOff + 1192, aboutOff + 1196)], [0x94, 0x1b, 0xd3, 0x4b]);
+    assert.equal(unpaired.buffer.readUInt32LE(aboutOff + 1017), 416417);
+
+    // Re-applying is rejected (fail closed).
+    assert.equal(applySettingsRebrand(unpaired.buffer).applied, false);
+    assert.equal(applyConnectionEntry(unpaired.buffer).applied, false);
+    assert.equal(applySettingsMenu(unpaired.buffer).applied, false);
+
+    // Paired mode on 1.27.0: header bell + listSortEdits + synthesis.
+    const paired = patchHermesBundleSafely(orig, { host: 'http://127.0.0.1:18080', token: 'tok-abc', versionCode: 3283 });
+    assert.equal(paired.mode, 'bytepatch-hbc-synthesized');
+    assert.equal(paired.settingsRebrand.applied, true);
+    assert.equal(paired.settingsRebrand.connectionEntry.applied, true);
+    assert.equal(paired.settingsRebrand.settingsMenu.applied, true);
+    assert.equal(paired.settingsRebrand.homeBell.applied, true, paired.settingsRebrand.homeBell.reason);
+    assert.equal(paired.settingsRebrand.homeBell.edits.length, 2);
+    const meta = JSON.parse(paired.gatewayTemplateJson.toString('utf8'));
+    assert.equal(meta.templateSha256, crypto.createHash('sha256').update(paired.gatewayTemplateHbc).digest('hex'));
+    assert.equal(meta.bodyOffset, 41996148);
+    assert.equal(meta.bodyLengthOffset, 42023164);
+    assert.ok(footerOk(paired.gatewayTemplateHbc));
+    assert.ok(footerOk(paired.buffer));
+
+    const templateConn = applySettingsMenu(applyConnectionEntry(applySettingsRebrand(plain.gatewayTemplateHbc).buffer).buffer).buffer;
+    assert.ok(applyHomeBarBell(templateConn).buffer.equals(paired.gatewayTemplateHbc));
+    assert.equal(applyHomeBarBell(paired.gatewayTemplateHbc).applied, false, 'not applied twice');
+    assert.equal(applyHomeBarBell(rebrandOnly.buffer).applied, false, 'needs connection entry first');
+
+    assert.equal(meta.listSort.live, 1);
+    assert.equal(meta.listSort.edits.length, 5);
+    assert.deepEqual(listSortEdits(paired.gatewayTemplateHbc).edits.map(e => e.label), [
+      'recencyOf: global.sorted ? last message : official recency',
+      'recencyOf: global.sorted ? last message : official recency: property cache sizes',
+      'SidebarSectionsView.resolve: sections <- FeedbackSheet.call(params)',
+      'toggleSectionCollapsed: fold any id',
+      'SearchButton: FeedbackSheet(props, 1)',
+    ]);
+    const sorted = applyListSortEdits(paired.gatewayTemplateHbc, [...meta.listSort.edits, ...meta.listSort.titles.zh]);
+    assert.ok(footerOk(sorted));
+    const runtime = synthesizeHermesBytecode(paired.gatewayTemplateHbc, meta, 'http://10.0.2.2:18080', 'tok');
+    assert.ok(footerOk(runtime));
+    assert.deepEqual([...runtime.subarray(settingsOff + 2969, settingsOff + 2977)], [0x94, 0x0a, 0xaf, 0xb6, 0x02, 0x00, 0x00, 0x7e]);
   }
 );

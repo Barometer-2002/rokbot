@@ -156,6 +156,142 @@ function u16le(n) { const b = Buffer.alloc(2); b.writeUInt16LE(n); return b; }
 function u32le(n) { const b = Buffer.alloc(4); b.writeUInt32LE(n >>> 0); return b; }
 function i32le(n) { const b = Buffer.alloc(4); b.writeInt32LE(n); return b; }
 
+const SETTINGS_PROFILES = {
+  4376: {
+    version: '1.26',
+    aboutSize: 1840,
+    aboutOtaDisp: 0x47,
+    showsDebugAt: 453,
+    accountArrAt: 1254,
+    accountArrCount: 5,
+    accountRegs: [[14, 0], [36, 1], [35, 2], [34, 3], [28, 4]],
+    accountNewRegs: [[14, 0], [35, 1], [34, 2], [28, 3], [28, 3]],
+    usageMemoAt: 1175,
+    usageMemoSlot: 19,
+    usageMovAt: 1212,
+    usageMovReg: 36,
+    appearanceMemoAt: 2429,
+    appearanceMemoSlot: 60,
+    languageMemoAt: 2688,
+    languageMemoSlot: 71,
+    prefsArrAt: 2857,
+    linkStart: 2993,
+    linkMov: 3686,
+    deadBlock: 3001,
+    deadBlockEnd: 3689,
+    linkMemoReg: 0x4f,
+    feedbackMemo: 3689,
+    feedbackMemoSlot: 0x67,
+    feedbackJmp: 3724,
+    feedbackJmpDisp: 0x5f,
+    fbNull: 3722,
+    insetGroupAt: 3740,
+    rcInsetGroup: 46,
+    insetRowAt: 3757,
+    rcInsetRow: 52,
+    fbNewObj: 3773,
+    fbCall2: 3783,
+    fbBack: 3788,
+    menuTail: 3778,
+    menuTailEnd: 3788,
+    onPressClo: 3792,
+    onPressIdxAt: 3795,
+    fbCall3At: 3803,
+    menuToRows: 3809,
+    memoStoreAt: 3819,
+    groupMovAt: 3847,
+    jsxsAt: 4171,
+    rcJsxs: 45,
+    jsxsEnvSlot: 42,
+    sheetArrAt: 4212,
+    sheetChild12At: 4264,
+    rcCharCode: 45,
+    rcSlice: 45,
+    rcPush: 45,
+    rcString: 52,
+    rcFromCharCode: 46,
+    // +3689..+3721 memo check and +3722..+3772 pre-row instructions
+    memoCheckHex: '5e 09 07 67 d5 1d 09 1f 5e 09 07 68 d5 15 09 16 5e 09 07 69 d5 0d 09 03 5e 09 07 6a af 85 00 00 00',
+    preRowHex: '94 13 b0 5f 13 3b 24 06 2a 44 22 24 21 b6 3b 23 06 14 45 21 23 2e e6 92 01 20 46 0f 06 fd 44 25 24 21 b6 45 24 23 34 49 9c',
+  },
+  4364: {
+    version: '1.27',
+    aboutSize: 1844,
+    aboutOtaDisp: 0x4b,
+    showsDebugAt: 453,
+    accountArrAt: 1222,
+    accountArrCount: 4,
+    accountRegs: [[14, 0], [35, 1], [34, 2], [28, 3]],
+    accountNewRegs: [[14, 0], [34, 1], [28, 2], [28, 2]],
+    usageMemoAt: 1149,
+    usageMemoSlot: 19,
+    usageMovAt: 1176,
+    usageMovReg: 35,
+    appearanceMemoAt: 2401,
+    appearanceMemoSlot: 59,
+    languageMemoAt: 2660,
+    languageMemoSlot: 70,
+    prefsArrAt: 2833,
+    linkStart: 2969,
+    linkMov: 3662,
+    deadBlock: 2977,
+    deadBlockEnd: 3665,
+    linkMemoReg: 0x4e,
+    feedbackMemo: 3665,
+    feedbackMemoSlot: 0x66,
+    feedbackJmp: 3700,
+    feedbackJmpDisp: 0x63,
+    fbNull: 3698,
+    insetGroupAt: 3716,
+    rcInsetGroup: 45,
+    insetRowAt: 3737,
+    rcInsetRow: 51,
+    fbNewObj: 3753,
+    fbCall2: 3763,
+    fbBack: 3768,
+    menuTail: 3758,
+    menuTailEnd: 3768,
+    onPressClo: 3772,
+    onPressIdxAt: 3775,
+    fbCall3At: 3783,
+    menuToRows: 3789,
+    memoStoreAt: 3799,
+    groupMovAt: 3827,
+    jsxsAt: 4159,
+    rcJsxs: 44,
+    jsxsEnvSlot: 41,
+    sheetArrAt: 4200,
+    sheetChild12At: 4252,
+    rcCharCode: 44,
+    rcSlice: 44,
+    rcPush: 44,
+    rcString: 51,
+    rcFromCharCode: 45,
+    memoCheckHex: '5e 09 07 66 d5 1d 09 1f 5e 09 07 67 d5 15 09 16 5e 09 07 68 d5 0d 09 03 5e 09 07 69 af 89 00 00 00',
+    preRowHex: '94 13 b0 63 13 3b 24 06 29 44 22 24 21 b5 3b 23 06 14 45 21 23 2d 3b 90 02 20 db 0f 00 00 b3 06 01 00 44 25 24 21 b5 45 24 23 33 1c 79',
+  },
+};
+
+function findShapeByKeys(buf, L, expectedKeys) {
+  const shapeCount = buf.readUInt32LE(88);
+  const target = expectedKeys.join();
+  const hits = [];
+  for (let idx = 0; idx < shapeCount; idx++) {
+    const keys = shapeKeys(buf, L, idx);
+    if (keys && keys.join() === target) hits.push(idx);
+  }
+  return hits.length === 1 ? hits[0] : null;
+}
+
+function findIdLiteralOffset(buf, L, strId) {
+  const pat = Buffer.concat([Buffer.from([0x41]), u32le(strId)]);
+  const lv = buf.subarray(L.lvOff, L.lvOff + L.literalValueBufferSize);
+  const first = lv.indexOf(pat);
+  if (first < 0) return null;
+  if (lv.indexOf(pat, first + 1) >= 0) return null;
+  return first;
+}
+
 /**
  * Applies the settings-sheet rebrand to one HBC v98 buffer. Returns
  * { buffer, applied, reason, edits }. The input buffer is never mutated.
@@ -168,7 +304,7 @@ export function applySettingsRebrand(hbcBuffer) {
 
   const wanted = new Set([
     'SettingsSheet', 'AboutBlock', 'title', 'regular', 'primary', 'Grok Bot', 'vXOMpL',
-    DONOR_STRING, 'grokbot://mcp/oauth/callback',
+    '_', DONOR_STRING, 'grokbot://mcp/oauth/callback',
   ]);
   const ids = findStringIds(buf, L, wanted);
   const one = name => (ids.get(name).length === 1 ? ids.get(name)[0] : null);
@@ -176,6 +312,7 @@ export function applySettingsRebrand(hbcBuffer) {
   for (const [name, id] of Object.entries(sid)) {
     if (id === null) return skip(`string "${name}" not found exactly once`);
   }
+  if (sid._ >= 256) return skip('string "_" needs a long index');
 
   const fns = findFunctions(buf, L, new Map([[sid.SettingsSheet, 'SettingsSheet'], [sid.AboutBlock, 'AboutBlock']]));
   const settingsList = fns.get('SettingsSheet') || [];
@@ -183,26 +320,21 @@ export function applySettingsRebrand(hbcBuffer) {
   if (settingsList.length !== 1 || aboutList.length !== 1) return skip('SettingsSheet/AboutBlock not found exactly once');
   const settings = settingsList[0];
   const about = aboutList[0];
-  if (settings.size !== 4376 || about.size !== 1840) return skip('unexpected SettingsSheet/AboutBlock bytecode size');
+  const P = SETTINGS_PROFILES[settings.size];
+  if (!P || about.size !== P.aboutSize) return skip('unexpected SettingsSheet/AboutBlock bytecode size');
 
   const expectAt = (abs, bytes) => buf.subarray(abs, abs + bytes.length).equals(bytes);
   const S = rel => settings.offset + rel;
   const A = rel => about.offset + rel;
 
   // --- SettingsSheet anchors -------------------------------------------------
-  // +73   GetByIdShort r31, r5, 5, '_'      (r31 = i18n._, never reassigned before +3724)
-  // +2993 GetByIndex r9, r7, 79 ; JStrictNotEqual +10, r9, r31   (footer note memo check)
-  // +3686 Mov r10, r9                       (link group element -> r10)
-  // +3689 GetByIndex r9, r7, 103            (feedback group memo check)
-  // +3724 JmpTrue +95, r32                  (feedbackKillSwitch)
-  // +4264 DefineOwnInDenseArray r20, r10, 12 (link group is sheet child #12)
   const settingsChecks = [
-    [S(73), hex('44 1f 05 05 30')],
-    [S(2993), hex('5e 09 07 4f d5 0a 09 1f')],
-    [S(3686), hex('10 0a 09')],
-    [S(3689), hex('5e 09 07 67')],
-    [S(3724), hex('b0 5f 20')],
-    [S(4264), hex('5a 14 0a 0c')],
+    [S(73), Buffer.from([0x44, 0x1f, 0x05, 0x05, sid._])],
+    [S(P.linkStart), hex(`5e 09 07 ${P.linkMemoReg.toString(16).padStart(2, '0')} d5 0a 09 1f`)],
+    [S(P.linkMov), hex('10 0a 09')],
+    [S(P.feedbackMemo), hex(`5e 09 07 ${P.feedbackMemoSlot.toString(16).padStart(2, '0')}`)],
+    [S(P.feedbackJmp), Buffer.from([OP.JmpTrue, P.feedbackJmpDisp, 0x20])],
+    [S(P.sheetChild12At), hex('5a 14 0a 0c')],
   ];
   for (const [abs, bytes] of settingsChecks) {
     if (!expectAt(abs, bytes)) return skip(`SettingsSheet bytes differ at +${abs - settings.offset}`);
@@ -210,14 +342,13 @@ export function applySettingsRebrand(hbcBuffer) {
 
   // --- AboutBlock anchors ----------------------------------------------------
   // +1011 NewObjectWithBufferLong r26, shape, valoff  -> SandText {size,weight,color,children:'Grok Bot'}
-  // +1192 LoadConstNull r27 ; +1194 JStrictEqual +71, r43, r1 (skip OTA note when r43 === undefined)
+  // +1192 LoadConstNull r27 ; +1194 JStrictEqual +disp, r43, r1 (skip OTA note when r43 === undefined)
   // +1226 NewObjectWithBufferLong r41, shape, valoff2 -> {id:'vXOMpL', values}
   if (buf[A(1011)] !== OP.NewObjectWithBufferLong || buf[A(1012)] !== 26) return skip('AboutBlock title literal not found');
   if (buf[A(1226)] !== OP.NewObjectWithBufferLong || buf[A(1227)] !== 41) return skip('AboutBlock OTA literal not found');
-  if (!expectAt(A(1192), hex('94 1b d3 47 2b 01'))) return skip('AboutBlock OTA branch differs');
+  if (!expectAt(A(1192), Buffer.from([0x94, 0x1b, 0xd3, P.aboutOtaDisp, 0x2b, 0x01]))) return skip('AboutBlock OTA branch differs');
   const titleValOff = buf.readUInt32LE(A(1017));
   const otaValOff = buf.readUInt32LE(A(1232));
-  if (otaValOff !== titleValOff + 9) return skip('AboutBlock literals are not adjacent');
 
   const titleOld = Buffer.concat([
     Buffer.from([0x54]), u16le(sid.title), u16le(sid.regular), u16le(sid.primary), u16le(sid['Grok Bot']),
@@ -226,11 +357,34 @@ export function applySettingsRebrand(hbcBuffer) {
   if (!expectAt(L.lvOff + titleValOff, titleOld)) return skip('AboutBlock title literal content differs');
   if (!expectAt(L.lvOff + otaValOff, otaOldHead)) return skip('AboutBlock OTA literal content differs');
 
+  let titleTargetOff = titleValOff;
+  let updateTitleLitPtr = false;
+  if (otaValOff !== titleValOff + 9) {
+    // When the OTA literal is no longer adjacent in the literal value buffer (1.27+),
+    // reuse three consecutive dead 5-byte {id: ...} literals (15 bytes >= 12) from the skipped link group.
+    const idShape = findShapeByKeys(buf, L, ['id']);
+    if (idShape === null) return skip('{id} shape not found');
+    const deadLitOff = buf.readUInt32LE(S(P.linkStart + 14 + 6));
+    const expectedDead = [P.linkStart + 14, P.linkStart + 60, P.linkStart + 184];
+    for (let k = 0; k < expectedDead.length; k++) {
+      const insAt = S(expectedDead[k]);
+      if (!expectAt(insAt, ins(OP.NewObjectWithBufferLong, 9, u32le(idShape), u32le(deadLitOff + 5 * k)))) {
+        return skip('AboutBlock literals are not adjacent and dead link-group literals differ');
+      }
+    }
+    if (!expectAt(L.lvOff + deadLitOff, Buffer.concat([Buffer.from([0x41]), u32le(sid[DONOR_STRING])]))) {
+      return skip('dead link-group donor literal differs');
+    }
+    titleTargetOff = deadLitOff;
+    updateTitleLitPtr = true;
+  }
+
   // --- donor string -> existing "rokbot" bytes ---------------------------------
   const donor = sid[DONOR_STRING];
   if (!stringIsPlain(buf, L, donor)) return skip('donor string is an identifier');
   const donorWord = buf.readUInt32LE(L.stOff + 4 * donor);
-  if ((donorWord >>> 24) === 255) return skip('donor string uses an overflow entry');
+  if ((donorWord & 1) !== 0) return skip('donor string is UTF-16');
+  const donorOverflow = (donorWord >>> 24) === 255 ? ((donorWord >>> 1) & 0x7fffff) : null;
   const host = stringEntry(buf, L, sid['grokbot://mcp/oauth/callback']);
   const brandOffset = host.offset + 'grokbot://mcp/oauth/callback'.indexOf(BRAND_NAME);
   if (host.utf16 || brandOffset >= 1 << 23) return skip('brand bytes are not addressable');
@@ -242,15 +396,22 @@ export function applySettingsRebrand(hbcBuffer) {
     bytes.copy(buf, abs);
     edits.push(label);
   };
-  write('settings: skip Help/Privacy/Terms/Grok Bot Terms group and plan footer note', S(2993), Buffer.concat([
-    Buffer.from([OP.LoadConstNull, 10, OP.JmpLong]), i32le(3689 - 2995), Buffer.from([OP.AsyncBreakCheck]),
+  write('settings: skip Help/Privacy/Terms/Grok Bot Terms group and plan footer note', S(P.linkStart), Buffer.concat([
+    Buffer.from([OP.LoadConstNull, 10, OP.JmpLong]), i32le(P.feedbackMemo - (P.linkStart + 2)), Buffer.from([OP.AsyncBreakCheck]),
   ]));
-  write('settings: skip Send Feedback group', S(3724), Buffer.from([OP.JmpTrue, 0x5f, 31]));
-  write('about: never render Expo OTA update note', A(1194), Buffer.from([OP.JStrictEqual, 0x47, 43, 43]));
-  write('about: title literal children -> rokbot', L.lvOff + titleValOff, Buffer.concat([
+  write('settings: skip Send Feedback group', S(P.feedbackJmp), Buffer.from([OP.JmpTrue, P.feedbackJmpDisp, 31]));
+  write('about: never render Expo OTA update note', A(1194), Buffer.from([OP.JStrictEqual, P.aboutOtaDisp, 43, 43]));
+  write('about: title literal children -> rokbot', L.lvOff + titleTargetOff, Buffer.concat([
     Buffer.from([0x53]), u16le(sid.title), u16le(sid.regular), u16le(sid.primary), Buffer.from([0x41]), u32le(donor),
   ]));
-  write('strings: 6YgCQb -> rokbot', L.stOff + 4 * donor, u32le(((BRAND_NAME.length << 24) | (brandOffset << 1)) >>> 0));
+  if (updateTitleLitPtr) {
+    write('about: point title literal at dead link-group literal', A(1017), u32le(titleTargetOff));
+  }
+  if (donorOverflow !== null) {
+    write('strings: 6YgCQb -> rokbot', L.ovOff + 8 * donorOverflow, Buffer.concat([u32le(brandOffset), u32le(BRAND_NAME.length)]));
+  } else {
+    write('strings: 6YgCQb -> rokbot', L.stOff + 4 * donor, u32le(((BRAND_NAME.length << 24) | (brandOffset << 1)) >>> 0));
+  }
 
   const sha1 = crypto.createHash('sha1').update(buf.subarray(0, buf.length - 20)).digest();
   sha1.copy(buf, buf.length - 20);
@@ -365,11 +526,15 @@ function ins(op, ...parts) {
   return Buffer.concat([Buffer.from([op]), ...parts.map(p => (Buffer.isBuffer(p) ? p : Buffer.from([p])))]);
 }
 
-function findUniqueFunction(buf, L, name, size) {
+function findUniqueFunction(buf, L, name, sizes) {
   const ids = findStringIds(buf, L, new Set([name])).get(name);
   if (ids.length !== 1) return null;
   const list = findFunctions(buf, L, new Map([[ids[0], name]])).get(name) || [];
-  if (list.length !== 1 || list[0].size !== size) return null;
+  if (list.length !== 1) return null;
+  if (sizes !== undefined && sizes !== null) {
+    const allowed = Array.isArray(sizes) || sizes instanceof Set ? new Set(sizes) : new Set([sizes]);
+    if (!allowed.has(list[0].size)) return null;
+  }
   return list[0];
 }
 
@@ -382,7 +547,7 @@ function overflowIndex(buf, L, id) {
 function connectionAnchors(buf, L, donorText = DONOR_TEXT) {
   const wanted = new Set([
     'SettingsSheet', 'onPress', '/settings/feedback', donorText, 'lastMessageAtMs', 'exyUec', 'charCodeAt', 'String',
-    'fromCharCode', ' ', '&', 'Diagnostics', 'localActivityAt', 'lastActivityAt', 'activity',
+    'fromCharCode', ' ', '&', 'Diagnostics', 'localActivityAt', 'lastActivityAt', 'activity', 'push',
   ]);
   const ids = findStringIds(buf, L, wanted);
   const sid = {};
@@ -391,11 +556,11 @@ function connectionAnchors(buf, L, donorText = DONOR_TEXT) {
     sid[name] = ids.get(name)[0];
   }
   sid.donor = sid[donorText];
-  const settings = findUniqueFunction(buf, L, 'SettingsSheet', 4376);
+  const settings = findUniqueFunction(buf, L, 'SettingsSheet', Object.keys(SETTINGS_PROFILES).map(Number));
   if (!settings) return { error: 'SettingsSheet not found exactly once' };
   const recency = findUniqueFunction(buf, L, 'recencyOf', 174);
   if (!recency) return { error: 'recencyOf not found exactly once' };
-  return { sid, settings, recency };
+  return { sid, settings, recency, profile: SETTINGS_PROFILES[settings.size] };
 }
 
 /**
@@ -410,48 +575,50 @@ export function applyConnectionEntry(hbcBuffer) {
   const buf = Buffer.from(hbcBuffer);
   const anchors = connectionAnchors(buf, L);
   if (anchors.error) return skip(anchors.error);
-  const { sid, settings } = anchors;
+  const { sid, settings, profile: P } = anchors;
   const S = rel => settings.offset + rel;
   const expectAt = (abs, bytes) => buf.subarray(abs, abs + bytes.length).equals(bytes);
 
+  const idShape = findShapeByKeys(buf, L, ['id']);
+  if (idShape === null) return skip('{id} shape not found');
+  const exyLiteral = findIdLiteralOffset(buf, L, sid.exyUec);
+  if (exyLiteral === null) return skip('{id:exyUec} literal not found');
+  if (sid.push >= 256) return skip('string "push" needs a long index');
+
   // SettingsSheet anchors (after recipe + rebrand).
+  const linkJumpBytes = ins(OPX.JmpLong, i32le(P.feedbackMemo - (P.linkStart + 2)));
   const checks = [
-    // +447 GetById r5, r14, 25, 'showsDebugTools'; +453 recipe: LoadConstTrue r14 x2; +457 LoadConstUndefined r5; +459 JmpFalse
-    [453, hex('95 0e 95 0e 93 05 b2 55 0e')],
-    // +2993 rebrand: LoadConstNull r10; JmpLong +694; AsyncBreakCheck -> link group block +3001..+3688 is dead
-    [2993, hex('94 0a af b6 02 00 00 7e')],
-    // +3722 LoadConstNull r19; +3724 rebrand JmpTrue +95, r31
-    [3722, hex('94 13 b0 5f 1f')],
-    // +3773 NewObjectWithBufferLong r39, 347, <Send Feedback>; +3783 Call2 r39, r31, r1, r39; +3788 PutOwnBySlotIdx r35, r39, 0
-    [3773, hex('02 27 5b 01 00 00')],
-    [3783, hex('6e 27 1f 01 27 52 23 27 00')],
-    // +3792 CreateClosureLongIndex r38, r38, <onPress>
-    [3792, hex('85 26 26')],
-    // +4171 GetByIdShort r19, r18, 45, 'jsxs' | +3740 GetById r33, r35, 46, 'InsetGroup' | +3757 GetById r36, r35, 52, 'InsetGroupNavRow'
-    [4171, hex('44 13 12 2d')],
-    [3740, hex('45 21 23 2e')],
-    [3757, hex('45 24 23 34')],
+    // +447 GetById r5, r14, ..., 'showsDebugTools'; +453 recipe: LoadConstTrue r14 x2; +457 LoadConstUndefined r5; +459 JmpFalse
+    [P.showsDebugAt, hex('95 0e 95 0e 93 05 b2 55 0e')],
+    // rebrand: LoadConstNull r10; JmpLong -> feedbackMemo; AsyncBreakCheck -> dead block
+    [P.linkStart, Buffer.concat([Buffer.from([OP.LoadConstNull, 10]), linkJumpBytes, Buffer.from([OP.AsyncBreakCheck])])],
+    // LoadConstNull r19; rebrand JmpTrue +disp, r31
+    [P.fbNull, Buffer.from([OP.LoadConstNull, 19, OP.JmpTrue, P.feedbackJmpDisp, 31])],
+    // NewObjectWithBufferLong r39, idShape, <Send Feedback>; Call2 r39, r31, r1, r39; PutOwnBySlotIdx r35, r39, 0
+    [P.fbNewObj, ins(OPX.NewObjectWithBufferLong, 39, u32le(idShape))],
+    [P.fbCall2, hex('6e 27 1f 01 27 52 23 27 00')],
+    // CreateClosureLongIndex r38, r38, <onPress>
+    [P.onPressClo, hex('85 26 26')],
+    // GetByIdShort r19, r18, rcJsxs, 'jsxs' | GetById r33, r35, rcInsetGroup, 'InsetGroup' | GetById r36, r35, rcInsetRow, 'InsetGroupNavRow'
+    [P.jsxsAt, Buffer.from([0x44, 0x13, 0x12, P.rcJsxs])],
+    [P.insetGroupAt, Buffer.from([0x45, 0x21, 0x23, P.rcInsetGroup])],
+    [P.insetRowAt, Buffer.from([0x45, 0x24, 0x23, P.rcInsetRow])],
   ];
   for (const [rel, bytes] of checks) {
     if (!expectAt(S(rel), bytes)) return skip(`SettingsSheet bytes differ at +${rel}`);
   }
   // The row's onPress closure must be the one pushing '/settings/feedback'.
-  const onPressIndex = buf.readUInt32LE(S(3795));
+  const onPressIndex = buf.readUInt32LE(S(P.onPressIdxAt));
   const onPress = functionInfo(buf, L, onPressIndex);
   if (onPress.name !== sid.onPress || onPress.size !== 25) return skip('feedback onPress not found');
   // GetParentEnvironment r0,0; LoadFromEnvironment r2,r0,0; GetByIdShort r1,r2,0,'push';
   // LoadConstStringLongIndex r0,'/settings/feedback'; Call2 r0,r1,r2,r0; Ret r0
   const onPressBody = Buffer.concat([
-    hex('34 00 00 3b 02 00 00 44 01 02 00 d6'),
+    hex('34 00 00 3b 02 00 00 44 01 02 00'), Buffer.from([sid.push]),
     ins(OPX.LoadConstStringLongIndex, 0, u32le(sid['/settings/feedback'])),
     hex('6e 00 01 02 00 76 00'),
   ]);
   if (!expectAt(onPress.offset, onPressBody)) return skip('feedback onPress body differs');
-  // {id:'exyUec'} literal (shape 347) used by the official "Connection" label.
-  const EXY_LITERAL = 399145;
-  if (!expectAt(L.lvOff + EXY_LITERAL, Buffer.concat([Buffer.from([0x41]), u32le(sid.exyUec)]))) {
-    return skip('{id:exyUec} literal not found');
-  }
   // Donor: identifier 'feedbackKillSwitch' (overflow entry) -> "lastMessageAt" + its hash.
   const donorIdx = overflowIndex(buf, L, sid.donor);
   const hostIdx = overflowIndex(buf, L, sid.lastMessageAtMs);
@@ -469,19 +636,19 @@ export function applyConnectionEntry(hbcBuffer) {
   if (sid.charCodeAt >= 256 || sid.String >= 65536) return skip('charCodeAt/String ids out of range');
 
   // --- label builder placed in the dead link-group block ---------------------
-  const D = 3001;
-  const BACK = 3788;
+  const D = P.deadBlock;
+  const BACK = P.fbBack;
   const code = [];
   let pos = D;
   const emit = b => { code.push(b); pos += b.length; };
   const jmpLongTo = target => ins(OPX.JmpLong, i32le(target - pos));
-  // Registers: r39 = label (consumed at +3788). Scratch only r0 (number register; numbers
-  // only), r9, r19 and r40, all overwritten before their next read after +3788. Registers
+  // Registers: r39 = label (consumed at fbBack). Scratch only r0 (number register; numbers
+  // only), r9, r19 and r40, all overwritten before their next read after fbBack. Registers
   // above r40 are SettingsSheet's outgoing-call area: Call* instructions write the callee
   // frame there, so nothing may be kept in them across a call.
-  emit(ins(OPX.NewObjectWithBufferLong, 39, u32le(347), u32le(EXY_LITERAL)));
+  emit(ins(OPX.NewObjectWithBufferLong, 39, u32le(idShape), u32le(exyLiteral)));
   emit(ins(OPX.Call2, 39, 31, 1, 39));                       // r39 = i18n._({id:'exyUec'})
-  emit(ins(OPX.GetByIdShort, 40, 39, 45, sid.charCodeAt));
+  emit(ins(OPX.GetByIdShort, 40, 39, P.rcCharCode, sid.charCodeAt));
   emit(ins(OPX.LoadConstZero, 9));
   emit(ins(OPX.Call2, 0, 40, 39, 9));                         // r0 = r39.charCodeAt(0)
   const zhJumps = [];
@@ -499,8 +666,8 @@ export function applyConnectionEntry(hbcBuffer) {
   emit(jmpLongTo(BACK));
   const zh = pos;
   emit(ins(OPX.GetGlobalObject, 19));
-  emit(ins(OPX.TryGetById, 19, 19, 52, u16le(sid.String)));  // r19 = String
-  emit(ins(OPX.GetById, 40, 19, 46, u16le(sid.fromCharCode))); // r40 = String.fromCharCode
+  emit(ins(OPX.TryGetById, 19, 19, P.rcString, u16le(sid.String)));       // r19 = String
+  emit(ins(OPX.GetById, 40, 19, P.rcFromCharCode, u16le(sid.fromCharCode))); // r40 = String.fromCharCode
   emit(ins(OPX.LoadConstInt, 9, i32le(0x8fde)));  // 连
   emit(ins(OPX.LoadConstInt, 0, i32le(0x63a5)));  // 接
   emit(ins(OPX.Call3, 39, 40, 19, 9, 0));
@@ -514,7 +681,7 @@ export function applyConnectionEntry(hbcBuffer) {
   emit(jmpLongTo(BACK));
   const block = Buffer.concat(code);
   for (const at of zhJumps) block[at - D + 1] = zh - at;
-  if (D + block.length > 3689) return skip('label builder does not fit');
+  if (D + block.length > P.deadBlockEnd) return skip('label builder does not fit');
 
   // --- apply -------------------------------------------------------------------
   const edits = [];
@@ -522,12 +689,12 @@ export function applyConnectionEntry(hbcBuffer) {
     bytes.copy(buf, abs);
     edits.push(label);
   };
-  write('settings: no header bug button (showsDebugTools -> false)', S(453), hex('96 0e 96 0e'));
-  write('settings: build the former feedback group again', S(3724), Buffer.from([OP.JmpTrue, 0x5f, 19]));
+  write('settings: no header bug button (showsDebugTools -> false)', S(P.showsDebugAt), hex('96 0e 96 0e'));
+  write('settings: build the former feedback group again', S(P.feedbackJmp), Buffer.from([OP.JmpTrue, P.feedbackJmpDisp, 19]));
   // Pad the rest of the dead block with 1-byte AsyncBreakCheck so linear disassemblers stay in sync.
-  write('settings: label builder in the dead link-group block', S(D), Buffer.concat([block, Buffer.alloc(3689 - D - block.length, OP.AsyncBreakCheck)]));
-  write('settings: feedback label -> jump to the label builder', S(3773), Buffer.concat([
-    ins(OPX.JmpLong, i32le(D - 3773)), hex('94 00 94 00 94 00 94 00 94 00'),
+  write('settings: label builder in the dead link-group block', S(D), Buffer.concat([block, Buffer.alloc(P.deadBlockEnd - D - block.length, OP.AsyncBreakCheck)]));
+  write('settings: feedback label -> jump to the label builder', S(P.fbNewObj), Buffer.concat([
+    ins(OPX.JmpLong, i32le(D - P.fbNewObj)), hex('94 00 94 00 94 00 94 00 94 00'),
   ]));
   write('onPress: /settings/feedback push -> no-op', onPress.offset, Buffer.concat([
     Buffer.from([OPX.LoadConstUndefined, 0, OPX.Ret, 0]), Buffer.alloc(onPress.size - 4, OP.AsyncBreakCheck),
@@ -743,14 +910,18 @@ export function applySettingsMenu(hbcBuffer) {
   const L = parseLayout(hbcBuffer);
   if (!L) return skip('not a Hermes v98 bytecode file');
   const buf = Buffer.from(hbcBuffer);
-  const settings = findUniqueFunction(buf, L, 'SettingsSheet', 4376);
+  const settings = findUniqueFunction(buf, L, 'SettingsSheet', Object.keys(SETTINGS_PROFILES).map(Number));
   if (!settings) return skip('SettingsSheet not found exactly once');
+  const P = SETTINGS_PROFILES[settings.size];
+  const is127 = settings.size === 4364;
   const S = rel => settings.offset + rel;
   const expectAt = (abs, bytes) => buf.subarray(abs, abs + bytes.length).equals(bytes);
 
-  const words = ['Icon', 'Style', 'Settings', 'App', 'M', 'I', 'U', 'model', 'input', 'updates', MIGRATION_SOURCE, 'slice'];
+  const words = is127
+    ? ['Icon', 'Style', 'Settings', 'App', 'Grok Bot', 'viewModel', 'ZodInput', 'useUpdates', 'customData', MIGRATION_SOURCE, 'slice']
+    : ['Icon', 'Style', 'Settings', 'App', 'M', 'I', 'U', 'model', 'input', 'updates', MIGRATION_SOURCE, 'slice'];
   const wanted = new Set([BRAND_NAME, 'jsxs', 'charCodeAt', 'String', 'fromCharCode', ' ', '&', 'Diagnostics', 'string', 'push',
-    SUGGESTIONS_MESSAGE.id, DATA_MESSAGE.id, ...words]);
+    SUGGESTIONS_MESSAGE.id, 'exyUec', ...(is127 ? [] : [DATA_MESSAGE.id]), ...words]);
   const ids = findStringIds(buf, L, wanted);
   const sid = {};
   for (const name of wanted) {
@@ -762,137 +933,199 @@ export function applySettingsMenu(hbcBuffer) {
   }
   for (const name of [' ', '&', 'Diagnostics', 'string']) if (sid[name] >= 65536) return skip(`string "${name}" needs a long index`);
 
-  const EXY_LITERAL = 399145;
+  const idShape = findShapeByKeys(buf, L, ['id']);
+  const rowShape = findShapeByKeys(buf, L, ['label', 'onPress']);
+  const groupShape = findShapeByKeys(buf, L, ['header', 'children']);
+  if (idShape === null || rowShape === null || groupShape === null) return skip('required object shapes not found');
+  const exyLiteral = findIdLiteralOffset(buf, L, sid.exyUec);
+  const suggestionsLiteral = findIdLiteralOffset(buf, L, sid[SUGGESTIONS_MESSAGE.id]);
+  if (exyLiteral === null) return skip('{id:exyUec} literal not found');
+  if (suggestionsLiteral === null) return skip(`{id:${SUGGESTIONS_MESSAGE.id}} literal not found`);
+  if (!is127 && !expectAt(L.lvOff + DATA_MESSAGE.literal, Buffer.concat([Buffer.from([0x41]), u32le(sid[DATA_MESSAGE.id])]))) {
+    return skip(`{id:${DATA_MESSAGE.id}} literal not found`);
+  }
+  const twoNullLit = is127 ? buf.readUInt32LE(S(P.fbNewObj - 4)) : 114747;
+  if (buf[L.lvOff + twoNullLit] !== 0x02) return skip('two-null literal differs');
+
+  const sheetRegs = [[30, 0], [29, 1], [15, 2], [28, 3], [27, 4], [14, 5], [12, 6],
+    [26, 7], [25, 8], [24, 9], [11, 10], [23, 11], [10, 12], [9, 13], [8, 14], [22, 15], [21, 16]];
   const checks = [
-    // +1254 NewArray r27, 5 ; account group children [AccountRow, Usage, Manage, Passkeys, Vault] ; +1278 PutOwnBySlotIdx r9, r27, 0
-    [1254, Buffer.concat([ins(8, 27, u16le(5)), denseWrites(27, [[14, 0], [36, 1], [35, 2], [34, 3], [28, 4]]), hex('52 09 1b 00')])],
-    // +1175 the Usage element (r9) is stored in memo slot 19 ; +1212 Mov r36, r9
-    [1175, hex('8b 00 13 61 07 00 09')],
-    [1212, hex('10 24 09')],
-    // +2429 the Appearance row element (r9) -> memo slot 60 ; +2436 Mov r19, r9
-    [2429, hex('8b 00 3c 61 07 00 09 10 13 09')],
-    // +2688 the Language row element (r9) -> memo slot 71 ; +2695 Mov r10, r9
-    [2688, hex('8b 00 47 61 07 00 09 10 0a 09')],
-    // +2857 NewArray r35, 6 ; [Notifications, Sound, Appearance, Language, Haptics, DataSharing] ; +2885 PutOwnBySlotIdx r9, r35, 0
-    [2857, Buffer.concat([ins(8, 35, u16le(6)), denseWrites(35, [[39, 0], [23, 1], [19, 2], [10, 3], [37, 4], [36, 5]]), hex('52 09 23 00')])],
-    // rokbot.3 label builder at +3001: r39 = i18n._({id:'exyUec'})
-    [3001, Buffer.concat([ins(OPX.NewObjectWithBufferLong, 39, u32le(347), u32le(EXY_LITERAL)), ins(OPX.Call2, 39, 31, 1, 39)])],
-    // +3689..+3721 memo check of the group: GetByIndex r9, r7, 103..106 against r31, r22, r3, then the
-    // cached group (JmpLong +133 -> +3850); every miss jumps to +3722 LoadConstNull r19.
-    [3689, hex('5e 09 07 67 d5 1d 09 1f 5e 09 07 68 d5 15 09 16 5e 09 07 69 d5 0d 09 03 5e 09 07 6a af 85 00 00 00')],
-    // +3722 LoadConstNull r19 ; +3724 JmpTrue +95, r19 ; +3727..+3772 r36, r34, r35, r33, r32, r37, r36 only
-    [3722, hex('94 13 b0 5f 13 3b 24 06 2a 44 22 24 21 b6 3b 23 06 14 45 21 23 2e e6 92 01 20 46 0f 06 fd 44 25 24 21 b6 45 24 23 34 49 9c')],
-    // +3763 NewObjectWithBufferLong r35, 11202, 114747 ({label, onPress}) ; +3773 JmpLong -> +3001 ; +3778 padding
-    [3763, ins(OPX.NewObjectWithBufferLong, 35, u32le(11202), u32le(114747))],
-    [3773, Buffer.concat([ins(OPX.JmpLong, i32le(3001 - 3773)), hex('94 00 94 00 94 00 94 00 94 00')])],
-    // +3788 PutOwnBySlotIdx r35, r39, 0 ; +3792 CreateClosureLongIndex r38, ...
-    [3788, hex('52 23 27 00 85 26 26')],
-    // +3803 Call3 r35, r37, r1, r36, r35 ; +3809 PutOwnBySlotIdx r32, r35, 0 ; Call3 r19, r34, r1, r33, r32
-    [3803, hex('6f 23 25 01 24 23 52 20 23 00 6f 13 22 01 21 20')],
-    // +3819 LoadConstUInt8 r0, 103 (memo store of the group) ; +3847 Mov r9, r19
-    [3819, hex('8b 00 67')],
-    [3847, hex('10 09 13')],
-    // +4212 NewArray r20, 17 ; sheet children
-    [4212, Buffer.concat([ins(8, 20, u16le(17)), denseWrites(20, [[30, 0], [29, 1], [15, 2], [28, 3], [27, 4], [14, 5], [12, 6],
-      [26, 7], [25, 8], [24, 9], [11, 10], [23, 11], [10, 12], [9, 13], [8, 14], [22, 15], [21, 16]])])],
+    // account group children -> PutOwnBySlotIdx r9, r27, 0
+    [P.accountArrAt, Buffer.concat([ins(8, 27, u16le(P.accountArrCount)), denseWrites(27, P.accountRegs), hex('52 09 1b 00')])],
+    // Usage element (r9) stored in memo slot 19 ; Mov rUsage, r9
+    [P.usageMemoAt, Buffer.from([0x8b, 0x00, P.usageMemoSlot, 0x61, 0x07, 0x00, 0x09])],
+    [P.usageMovAt, Buffer.from([0x10, P.usageMovReg, 0x09])],
+    // Appearance row element (r9) -> memo slot ; Mov r19, r9
+    [P.appearanceMemoAt, Buffer.from([0x8b, 0x00, P.appearanceMemoSlot, 0x61, 0x07, 0x00, 0x09, 0x10, 0x13, 0x09])],
+    // Language row element (r9) -> memo slot ; Mov r10, r9
+    [P.languageMemoAt, Buffer.from([0x8b, 0x00, P.languageMemoSlot, 0x61, 0x07, 0x00, 0x09, 0x10, 0x0a, 0x09])],
+    // [Notifications, Sound, Appearance, Language, Haptics, DataSharing] ; PutOwnBySlotIdx r9, r35, 0
+    [P.prefsArrAt, Buffer.concat([ins(8, 35, u16le(6)), denseWrites(35, [[39, 0], [23, 1], [19, 2], [10, 3], [37, 4], [36, 5]]), hex('52 09 23 00')])],
+    // rokbot.3 label builder at deadBlock: r39 = i18n._({id:'exyUec'})
+    [P.deadBlock, Buffer.concat([ins(OPX.NewObjectWithBufferLong, 39, u32le(idShape), u32le(exyLiteral)), ins(OPX.Call2, 39, 31, 1, 39)])],
+    // memo check of the group and pre-row instructions
+    [P.feedbackMemo, hex(P.memoCheckHex)],
+    [P.fbNull, hex(P.preRowHex)],
+    // NewObjectWithBufferLong r35, rowShape, twoNullLit ({label, onPress}) ; JmpLong -> deadBlock ; padding
+    [P.fbNewObj - 10, ins(OPX.NewObjectWithBufferLong, 35, u32le(rowShape), u32le(twoNullLit))],
+    [P.fbNewObj, Buffer.concat([ins(OPX.JmpLong, i32le(P.deadBlock - P.fbNewObj)), hex('94 00 94 00 94 00 94 00 94 00')])],
+    // PutOwnBySlotIdx r35, r39, 0 ; CreateClosureLongIndex r38, ...
+    [P.fbBack, hex('52 23 27 00 85 26 26')],
+    // Call3 r35, r37, r1, r36, r35 ; PutOwnBySlotIdx r32, r35, 0 ; Call3 r19, r34, r1, r33, r32
+    [P.fbCall3At, hex('6f 23 25 01 24 23 52 20 23 00 6f 13 22 01 21 20')],
+    // LoadConstUInt8 r0, feedbackMemoSlot (memo store of the group) ; Mov r9, r19
+    [P.memoStoreAt, Buffer.from([0x8b, 0x00, P.feedbackMemoSlot])],
+    [P.groupMovAt, hex('10 09 13')],
+    // NewArray r20, 17 ; sheet children
+    [P.sheetArrAt, Buffer.concat([ins(8, 20, u16le(17)), denseWrites(20, sheetRegs)])],
   ];
   for (const [rel, bytes] of checks) {
     if (!expectAt(S(rel), bytes)) return skip(`SettingsSheet bytes differ at +${rel}`);
   }
-  // rokbot.3 label builder ends with a JmpLong to +3788 and is followed by free padding.
-  let free = MENU_BLOCK_END;
-  while (free > MENU_BLOCK && buf[S(free - 1)] === OP.AsyncBreakCheck) free--;
-  if (free > 3160 || !expectAt(S(free - 5), ins(OPX.JmpLong, i32le(3788 - (free - 5))))) return skip('rokbot.3 label builder not found');
-  // Shapes: 11202 {label, onPress}; 10320 {header, children}; both with the two-null values at 114747;
-  // 347 {id} with the official "Suggestions" message id at SUGGESTIONS_MESSAGE.literal.
-  const rowKeys = shapeKeys(buf, L, 11202);
-  const groupKeys = shapeKeys(buf, L, 10320);
-  const idKeys = shapeKeys(buf, L, 347);
-  if (!rowKeys || rowKeys.join() !== 'label,onPress') return skip('row shape differs');
-  if (!groupKeys || groupKeys.join() !== 'header,children') return skip('group shape differs');
-  if (!idKeys || idKeys.join() !== 'id') return skip('{id} shape differs');
-  if (buf[L.lvOff + 114747] !== 0x02) return skip('two-null literal differs');
-  if (!expectAt(L.lvOff + SUGGESTIONS_MESSAGE.literal, Buffer.concat([Buffer.from([0x41]), u32le(sid[SUGGESTIONS_MESSAGE.id])]))) {
-    return skip(`{id:${SUGGESTIONS_MESSAGE.id}} literal not found`);
-  }
-  if (!expectAt(L.lvOff + DATA_MESSAGE.literal, Buffer.concat([Buffer.from([0x41]), u32le(sid[DATA_MESSAGE.id])]))) {
-    return skip(`{id:${DATA_MESSAGE.id}} literal not found`);
+  // rokbot.3 label builder ends with a JmpLong to fbBack and is followed by free padding.
+  let free = P.deadBlockEnd;
+  while (free > P.deadBlock && buf[S(free - 1)] === OP.AsyncBreakCheck) free--;
+  if (free > P.deadBlock + 160 || !expectAt(S(free - 5), ins(OPX.JmpLong, i32le(P.fbBack - (free - 5))))) {
+    return skip('rokbot.3 label builder not found');
   }
 
   const resolve = pieces => pieces.map(p => {
     if (typeof p === 'string') return p;
-    if (p.m) return { lit: SUGGESTIONS_MESSAGE.literal };
+    if (p.m) return { lit: suggestionsLiteral };
     if (p.cap) return { cap: sid[p.cap], w: sid[p.w] };
     return { id: sid[p.s] };
   });
   const POS = key => MENU_ORDER.indexOf(key);
-  const shared = { back: 3788, memo: 3819 };
+  const shared = { back: P.fbBack, memo: P.memoStoreAt };
+  const loadStr = (reg, id) => (id < 65536 ? ins(OPX.LoadConstString, reg, u16le(id)) : ins(OPX.LoadConstStringLongIndex, reg, u32le(id)));
 
-  // --- P: prologue over the memo check (+3689..+3721), falls through to +3722 ----
-  const P = rangeAsm(MENU_PROLOGUE);
-  P.emit(ins(OPX.NewObjectWithBufferLong, 39, u32le(347), u32le(EXY_LITERAL)));
-  P.emit(ins(OPX.Call2, 39, 31, 1, 39));                          // r39 = i18n._({id:'exyUec'})
-  P.emit(ins(OPX.GetByIdShort, 40, 39, 45, sid.charCodeAt));
-  P.emit(ins(OPX.LoadConstZero, 9));
-  P.emit(ins(OPX.Call2, 0, 40, 39, 9));                           // r0 = r39.charCodeAt(0)
-  P.emit(ins(OPX.LoadConstInt, 9, i32le(0x8fde)));                // r9 = 连 (compared first in A)
-  const prologue = P.build({});
-  if (MENU_PROLOGUE + prologue.length > MENU_PROLOGUE_END) return skip('menu prologue does not fit');
+  // --- Pr: prologue over the memo check, falls through to fbNull ----
+  const Pr = rangeAsm(P.feedbackMemo);
+  Pr.emit(ins(OPX.NewObjectWithBufferLong, 39, u32le(idShape), u32le(exyLiteral)));
+  Pr.emit(ins(OPX.Call2, 39, 31, 1, 39));                          // r39 = i18n._({id:'exyUec'})
+  Pr.emit(ins(OPX.GetByIdShort, 40, 39, P.rcCharCode, sid.charCodeAt));
+  Pr.emit(ins(OPX.LoadConstZero, 9));
+  Pr.emit(ins(OPX.Call2, 0, 40, 39, 9));                           // r0 = r39.charCodeAt(0)
+  Pr.emit(ins(OPX.LoadConstInt, 9, i32le(0x8fde)));                // r9 = 连 (compared first in A)
+  const prologue = Pr.build({});
+  if (P.feedbackMemo + prologue.length > P.fbNull) return skip('menu prologue does not fit');
 
   // --- A + B: the dead block -----------------------------------------------------
-  const A = rangeAsm(MENU_BLOCK);
-  // A: labels (entered from +3773 with r35 = {label, onPress} object; r35 kept).
+  const A = rangeAsm(P.deadBlock);
+  // A: labels (entered from fbNewObj with r35 = {label, onPress} object; r35 kept).
   A.emit(ins(OPX.GetGlobalObject, 19));
-  A.emit(ins(OPX.TryGetById, 19, 19, 52, u16le(sid.String)));     // r19 = String
-  A.emit(ins(OPX.GetById, 32, 19, 46, u16le(sid.fromCharCode)));  // r32 = String.fromCharCode
+  A.emit(ins(OPX.TryGetById, 19, 19, P.rcString, u16le(sid.String)));     // r19 = String
+  A.emit(ins(OPX.GetById, 32, 19, P.rcFromCharCode, u16le(sid.fromCharCode)));  // r32 = String.fromCharCode
   A.emit(ins(8 /* NewArray */, 34, u16le(MENU_ORDER.length)));     // r34 = spec
-  A.near(OP.JStrictEqual, 'zh', 0, 9);                           // r9 = 连 (P)
+  A.near(OP.JStrictEqual, 'zh', 0, 9);                           // r9 = 连 (Pr)
   A.emit(ins(OPX.LoadConstInt, 9, i32le(0x9023)));                // 連
   A.far(214 /* JStrictNotEqualLong */, 'en', 0, 9);
-  A.here('zh');
-  for (const key of ['avatar', 'models', 'suggestions']) {        // r40 is free: 3-code chunks
-    emitLabel(A.emit, 39, [MENU_LABELS.zh[key]], 'all');
-    A.emit(ins(90, 34, 39, POS(key)));
-  }
-  emitLabel(A.emit, 39, ['连接与诊断'], 'all');
-  emitLabel(A.emit, 40, [MENU_LABELS.zh.update], 'first');         // stored by T
-  emitLabel(A.emit, 19, ['迁移'], 'none');                         // r19 = suffix of the migrate label (M)
-  A.far(OPX.JmpLong, 'migrate');
-  A.here('en');
-  A.emit(ins(OPX.LoadConstString, 9, u16le(sid[' '])));
-  A.emit(ins(OPX.Add, 39, 39, 9));
-  A.emit(ins(OPX.LoadConstString, 40, u16le(sid['&'])));
-  A.emit(ins(OPX.Add, 39, 39, 40));
-  A.emit(ins(OPX.Add, 39, 39, 9));
-  A.emit(ins(OPX.LoadConstString, 40, u16le(sid.Diagnostics)));
-  A.emit(ins(OPX.Add, 39, 39, 40));                               // "<Connection> & Diagnostics"
-  for (const key of NATIVE_ROWS) {
-    emitLabel(A.emit, 40, resolve(MENU_EN_PIECES[key]), 'first');
-    if (key !== 'update') A.emit(ins(90, 34, 40, POS(key)));
-    if (key === 'avatar') {                                       // the last String.fromCharCode call
-      A.emit(ins(OPX.GetByIdShort, 32, 9, 45, sid.slice));        // r32 = String.prototype.slice
-      A.emit(ins(139, 0, 1));                                     // r0 = 1 (word.slice(1))
+  if (!is127) {
+    A.here('zh');
+    for (const key of ['avatar', 'models', 'suggestions']) {        // r40 is free: 3-code chunks
+      emitLabel(A.emit, 39, [MENU_LABELS.zh[key]], 'all');
+      A.emit(ins(90, 34, 39, POS(key)));
     }
+    emitLabel(A.emit, 39, ['连接与诊断'], 'all');
+    emitLabel(A.emit, 40, [MENU_LABELS.zh.update], 'first');       // stored by T
+    emitLabel(A.emit, 19, ['迁移'], 'none');                       // r19 = suffix of the migrate label (M)
+    A.far(OPX.JmpLong, 'migrate');
+    A.here('en');
+    A.emit(ins(OPX.LoadConstString, 9, u16le(sid[' '])));
+    A.emit(ins(OPX.Add, 39, 39, 9));
+    A.emit(ins(OPX.LoadConstString, 40, u16le(sid['&'])));
+    A.emit(ins(OPX.Add, 39, 39, 40));
+    A.emit(ins(OPX.Add, 39, 39, 9));
+    A.emit(ins(OPX.LoadConstString, 40, u16le(sid.Diagnostics)));
+    A.emit(ins(OPX.Add, 39, 39, 40));                             // "<Connection> & Diagnostics"
+    for (const key of NATIVE_ROWS) {
+      emitLabel(A.emit, 40, resolve(MENU_EN_PIECES[key]), 'first');
+      if (key !== 'update') A.emit(ins(90, 34, 40, POS(key)));
+      if (key === 'avatar') {                                     // the last String.fromCharCode call
+        A.emit(ins(OPX.GetByIdShort, 32, 9, P.rcSlice, sid.slice)); // r32 = String.prototype.slice
+        A.emit(ins(139, 0, 1));                                   // r0 = 1 (word.slice(1))
+      }
+    }
+    // r19 = " Migration": ' ' + 'previousSessionMigration'.slice(15) (no "Migration" string in the bundle).
+    A.emit(ins(OPX.LoadConstString, 19, u16le(sid[' '])));
+    A.emit(ins(OPX.LoadConstString, 9, u16le(sid[MIGRATION_SOURCE])));
+    A.emit(ins(139, 0, MIGRATION_SOURCE.indexOf('Migration')));
+    A.emit(ins(OPX.Call2, 9, 32, 9, 0));
+    A.emit(ins(OPX.Add, 19, 19, 9));
+    // M (both branches): r9 = i18n._({id:'HKH-W-'}) + r19 ("数据迁移" / "資料迁移" / "Data Migration"),
+    // stored into the spec by T.
+    A.here('migrate');
+    A.emit(ins(OPX.NewObjectWithBufferLong, 9, u32le(idShape), u32le(DATA_MESSAGE.literal)));
+    A.emit(ins(OPX.Call2, 9, 31, 1, 9));
+    A.emit(ins(OPX.Add, 9, 9, 19));
+    A.far(OPX.JmpLong, 'tail');
+  } else {
+    // 1.27.0: HKH-W- is absent; build Chinese labels via fromCharCode and English labels via bundle slice().
+    A.here('zh');
+    for (const key of ['avatar', 'models', 'suggestions', 'update']) {
+      emitLabel(A.emit, 39, [MENU_LABELS.zh[key]], 'all');
+      A.emit(ins(90, 34, 39, POS(key)));
+    }
+    emitLabel(A.emit, 39, ['连接与诊断'], 'all');
+    emitLabel(A.emit, 40, [MENU_LABELS.zh.migrate], 'first');      // stored into r34[POS('migrate')] by T
+    A.far(OPX.JmpLong, 'tail');
+    A.here('en');
+    A.emit(loadStr(19, sid[' ']));                                 // r19 = ' '
+    A.emit(ins(OPX.Add, 39, 39, 19));
+    A.emit(loadStr(40, sid['&']));
+    A.emit(ins(OPX.Add, 39, 39, 40));
+    A.emit(ins(OPX.Add, 39, 39, 19));
+    A.emit(loadStr(40, sid.Diagnostics));
+    A.emit(ins(OPX.Add, 39, 39, 40));                             // "<Connection> & Diagnostics"
+    A.emit(ins(OPX.GetByIdShort, 32, 19, P.rcSlice, sid.slice));  // r32 = String.prototype.slice
+    const emitSlice = (dst, strName, start) => {
+      A.emit(loadStr(dst, sid[strName]));
+      A.emit(ins(139, 0, start));
+      A.emit(ins(OPX.Call2, dst, 32, dst, 0));
+    };
+    // "Bot Icon Style" = 'Grok Bot'.slice(5) + ' ' + 'Icon' + ' ' + 'Style'
+    emitSlice(40, 'Grok Bot', 5);
+    A.emit(ins(OPX.Add, 40, 40, 19));
+    A.emit(loadStr(9, sid.Icon));
+    A.emit(ins(OPX.Add, 40, 40, 9));
+    A.emit(ins(OPX.Add, 40, 40, 19));
+    A.emit(loadStr(9, sid.Style));
+    A.emit(ins(OPX.Add, 40, 40, 9));
+    A.emit(ins(90, 34, 40, POS('avatar')));
+    // "Model Settings" = 'viewModel'.slice(4) + ' ' + 'Settings'
+    emitSlice(40, 'viewModel', 4);
+    A.emit(ins(OPX.Add, 40, 40, 19));
+    A.emit(loadStr(9, sid.Settings));
+    A.emit(ins(OPX.Add, 40, 40, 9));
+    A.emit(ins(90, 34, 40, POS('models')));
+    // "Input Suggestions" = 'ZodInput'.slice(3) + ' ' + i18n._({id:'8J32PY'})
+    emitSlice(40, 'ZodInput', 3);                                 // leaves r0 = 3
+    A.emit(ins(OPX.Add, 40, 40, 19));
+    A.emit(ins(OPX.NewObjectWithBufferLong, 9, u32le(idShape), u32le(suggestionsLiteral)));
+    A.emit(ins(OPX.Call2, 9, 31, 1, 9));
+    A.emit(ins(OPX.Add, 40, 40, 9));
+    A.emit(ins(90, 34, 40, POS('suggestions')));
+    // "App Updates" = 'App' + ' ' + 'useUpdates'.slice(3) (reuses r0 = 3)
+    A.emit(loadStr(40, sid.App));
+    A.emit(ins(OPX.Add, 40, 40, 19));
+    A.emit(loadStr(9, sid.useUpdates));
+    A.emit(ins(OPX.Call2, 9, 32, 9, 0));
+    A.emit(ins(OPX.Add, 40, 40, 9));
+    A.emit(ins(90, 34, 40, POS('update')));
+    // "Data Migration" = 'customData'.slice(6) + ' ' + 'previousSessionMigration'.slice(15) -> r40 (stored by T)
+    emitSlice(40, 'customData', 6);
+    A.emit(ins(OPX.Add, 40, 40, 19));
+    emitSlice(9, MIGRATION_SOURCE, MIGRATION_SOURCE.indexOf('Migration'));
+    A.emit(ins(OPX.Add, 40, 40, 9));
+    A.far(OPX.JmpLong, 'tail');
   }
-  // r19 = " Migration": ' ' + 'previousSessionMigration'.slice(15) (no "Migration" string in the bundle).
-  A.emit(ins(OPX.LoadConstString, 19, u16le(sid[' '])));
-  A.emit(ins(OPX.LoadConstString, 9, u16le(sid[MIGRATION_SOURCE])));
-  A.emit(ins(139, 0, MIGRATION_SOURCE.indexOf('Migration')));
-  A.emit(ins(OPX.Call2, 9, 32, 9, 0));
-  A.emit(ins(OPX.Add, 19, 19, 9));
-  // M (both branches): r9 = i18n._({id:'HKH-W-'}) + r19 ("数据迁移" / "資料迁移" / "Data Migration"),
-  // stored into the spec by T.
-  A.here('migrate');
-  A.emit(ins(OPX.NewObjectWithBufferLong, 9, u32le(347), u32le(DATA_MESSAGE.literal)));
-  A.emit(ins(OPX.Call2, 9, 31, 1, 9));
-  A.emit(ins(OPX.Add, 9, 9, 19));
-  A.far(OPX.JmpLong, 'tail');
 
-  // B: rows (entered from +3809 with r34 = spec incl. the connection row, r38 = no-op onPress,
+  // B: rows (entered from menuToRows with r34 = spec incl. the connection row, r38 = no-op onPress,
   // r36 = InsetGroupNavRow, r37 = jsx, r33 = InsetGroup).
+  const memoSlots = { usage: P.usageMemoSlot, appearance: P.appearanceMemoSlot, language: P.languageMemoSlot };
   A.here('rows');
   for (const key of ['appearance', 'language', 'usage']) {
-    A.emit(ins(94 /* GetByIndex */, 9, 7, MEMO_SLOTS[key]));     // the official element of this render
+    A.emit(ins(94 /* GetByIndex */, 9, 7, memoSlots[key]));        // the official element of this render
     A.emit(ins(90, 34, 9, POS(key)));
   }
   A.emit(ins(8, 40, u16le(0)));                                   // r40 = [] (children)
@@ -904,68 +1137,70 @@ export function applySettingsMenu(hbcBuffer) {
   A.near(180 /* JmpUndefined */, 'done', 39);
   A.emit(ins(21 /* TypeOf */, 9, 39));
   A.near(213 /* JStrictNotEqual */, 'push', 9, 32);
-  A.emit(ins(OPX.NewObjectWithBufferLong, 35, u32le(11202), u32le(114747)));
+  A.emit(ins(OPX.NewObjectWithBufferLong, 35, u32le(rowShape), u32le(twoNullLit)));
   A.emit(ins(82 /* PutOwnBySlotIdx */, 35, 39, 0));               // label
   A.emit(ins(82, 35, 38, 1));                                     // onPress: rokbot.3 no-op
   A.emit(ins(OPX.Call3, 39, 37, 1, 36, 35));                      // jsx(InsetGroupNavRow, props)
   A.here('push');
-  A.emit(ins(OPX.GetByIdShort, 9, 40, 45, sid.push));
+  A.emit(ins(OPX.GetByIdShort, 9, 40, P.rcPush, sid.push));
   A.emit(ins(OPX.Call2, 9, 9, 40, 39));                           // r40.push(r39)
   A.emit(ins(OPX.Add, 0, 0, 19));
   A.near(174 /* Jmp */, 'loop');
   A.here('done');
-  A.emit(ins(OPX.NewObjectWithBufferLong, 32, u32le(10320), u32le(114747)));
-  A.emit(sid[BRAND_NAME] < 65536
-    ? ins(OPX.LoadConstString, 39, u16le(sid[BRAND_NAME]))
-    : ins(OPX.LoadConstStringLongIndex, 39, u32le(sid[BRAND_NAME])));
+  A.emit(ins(OPX.NewObjectWithBufferLong, 32, u32le(groupShape), u32le(twoNullLit)));
+  A.emit(loadStr(39, sid[BRAND_NAME]));
   A.emit(ins(82, 32, 39, 0));                                     // header: 'rokbot'
   A.emit(ins(82, 32, 40, 1));                                     // children
-  A.emit(ins(59 /* LoadFromEnvironment */, 34, 6, 42));
-  A.emit(ins(OPX.GetByIdShort, 34, 34, 45, sid.jsxs));
+  A.emit(ins(59 /* LoadFromEnvironment */, 34, 6, P.jsxsEnvSlot));
+  A.emit(ins(OPX.GetByIdShort, 34, 34, P.rcJsxs, sid.jsxs));
   A.emit(ins(OPX.Call3, 19, 34, 1, 33, 32));                      // r19 = jsxs(InsetGroup, props)
   A.far(OPX.JmpLong, 'memo');
 
-  // T: shared tail of both label branches (+3778, falls into +3788).
-  const T = rangeAsm(MENU_TAIL);
-  T.emit(ins(90, 34, 40, POS('update')));
-  T.emit(ins(90, 34, 9, POS('migrate')));
+  // T: shared tail of both label branches (menuTail, falls into fbBack).
+  const T = rangeAsm(P.menuTail);
+  if (!is127) {
+    T.emit(ins(90, 34, 40, POS('update')));
+    T.emit(ins(90, 34, 9, POS('migrate')));
+  } else {
+    T.emit(ins(90, 34, 40, POS('migrate')));
+  }
   const tail = T.build({});
-  // +3809: the connection row into the spec, then B.
-  const C = rangeAsm(3809);
+  // menuToRows: the connection row into the spec, then B.
+  const C = rangeAsm(P.menuToRows);
   C.emit(ins(90, 34, 35, POS('connection')));
   C.far(OPX.JmpLong, 'rows');
 
   let block;
   try {
-    block = A.build({ ...shared, tail: MENU_TAIL });
+    block = A.build({ ...shared, tail: P.menuTail });
   } catch (error) {
     return skip(`menu program: ${error.message}`);
   }
-  if (MENU_BLOCK + block.length > MENU_BLOCK_END) return skip(`menu block does not fit (${block.length} bytes)`);
+  if (P.deadBlock + block.length > P.deadBlockEnd) return skip(`menu block does not fit (${block.length} bytes)`);
   const toRows = C.build({ rows: A.labels.rows });
-  if (MENU_TAIL + tail.length > MENU_TAIL_END || toRows.length > 10) return skip('menu tail does not fit');
+  if (P.menuTail + tail.length > P.menuTailEnd || toRows.length > 10) return skip('menu tail does not fit');
 
   const edits = [];
   const write = (label, abs, bytes) => { bytes.copy(buf, abs); edits.push(label); };
-  write('settings: account group without the Usage row', S(1254), Buffer.concat([
-    ins(8, 27, u16le(4)), denseWrites(27, [[14, 0], [35, 1], [34, 2], [28, 3], [28, 3]]),
+  write('settings: account group without the Usage row', S(P.accountArrAt), Buffer.concat([
+    ins(8, 27, u16le(P.accountArrCount - 1)), denseWrites(27, P.accountNewRegs),
   ]));
-  write('settings: preferences group without Appearance and Language', S(2857), Buffer.concat([
+  write('settings: preferences group without Appearance and Language', S(P.prefsArrAt), Buffer.concat([
     ins(8, 35, u16le(4)), denseWrites(35, [[39, 0], [23, 1], [37, 2], [36, 3], [36, 3], [36, 3]]),
   ]));
-  write('settings: rokbot section program in the dead link-group block', S(MENU_BLOCK), Buffer.concat([
-    block, Buffer.alloc(MENU_BLOCK_END - MENU_BLOCK - block.length, OP.AsyncBreakCheck),
+  write('settings: rokbot section program in the dead link-group block', S(P.deadBlock), Buffer.concat([
+    block, Buffer.alloc(P.deadBlockEnd - P.deadBlock - block.length, OP.AsyncBreakCheck),
   ]));
-  write('settings: rokbot section rebuilt on every render (prologue over the memo check)', S(MENU_PROLOGUE), Buffer.concat([
-    prologue, Buffer.alloc(MENU_PROLOGUE_END - MENU_PROLOGUE - prologue.length, OP.AsyncBreakCheck),
+  write('settings: rokbot section rebuilt on every render (prologue over the memo check)', S(P.feedbackMemo), Buffer.concat([
+    prologue, Buffer.alloc(P.fbNull - P.feedbackMemo - prologue.length, OP.AsyncBreakCheck),
   ]));
-  write('settings: last label stored after the label builder', S(MENU_TAIL), Buffer.concat([
-    tail, Buffer.alloc(MENU_TAIL_END - MENU_TAIL - tail.length, OP.AsyncBreakCheck),
+  write('settings: last label stored after the label builder', S(P.menuTail), Buffer.concat([
+    tail, Buffer.alloc(P.menuTailEnd - P.menuTail - tail.length, OP.AsyncBreakCheck),
   ]));
-  write('settings: feedback group -> rokbot section', S(3809), Buffer.concat([
+  write('settings: feedback group -> rokbot section', S(P.menuToRows), Buffer.concat([
     toRows, Buffer.alloc(10 - toRows.length, OP.AsyncBreakCheck),
   ]));
-  write('settings: rokbot section right after the account group', S(4224), denseWrites(20, [
+  write('settings: rokbot section right after the account group', S(P.sheetArrAt + 12), denseWrites(20, [
     [15, 2], [9, SHEET_CHILD_INDEX], [28, 4], [27, 5], [14, 6], [12, 7], [26, 8], [25, 9], [24, 10], [11, 11], [23, 12], [10, 13],
   ]));
   const sha1 = crypto.createHash('sha1').update(buf.subarray(0, buf.length - 20)).digest();
@@ -1267,9 +1502,17 @@ function emitTitle(a, dst, title, { str, fcc, tmp, codesBase }) {
 
 /**
  * FeedbackSheet's new body (see above): (props, 1) -> B, no receiver -> C, else A. Frame: r0-r1 number, r2-r5 non-pointer, r6.. pointer.
- * `ctx`: { g, selfIndex, modules: {queries, session, agents}, titles }.
+ * `ctx`: { g, selfIndex, modules: {queries, session, agents}, titles, literals }.
  */
-function feedbackSheetLiveBody({ g, selfIndex, modules, titles }) {
+function emitNewObjectWithBuffer(emit, reg, shape, lit) {
+  if (shape < 65536 && lit < 65536) {
+    emit(ins(OPG.NewObjectWithBuffer, reg, u16le(shape), u16le(lit)));
+  } else {
+    emit(ins(OPG.NewObjectWithBufferLong, reg, u32le(shape), u32le(lit)));
+  }
+}
+
+function feedbackSheetLiveBody({ g, selfIndex, modules, titles, literals }) {
   const a = assembler();
   const PROP = (dst, obj, name) => getById(a, dst, obj, g[name]);
   // (props, 1) -> B; this == null -> C (an event handler is called without a receiver); else A.
@@ -1319,7 +1562,7 @@ function feedbackSheetLiveBody({ g, selfIndex, modules, titles }) {
   a.emit(ins(OPG.StoreToEnvironment, 24, 0, 22));
   a.emit(ins(OPG.CreateClosure, 25, 24, u16le(selfIndex)));    // onPress -> (C)
   // bell icon {name:'bell', variant, size:20, tone, color, weight:'medium'}
-  a.emit(ins(OPG.NewObjectWithBufferLong, 26, u32le(9325), u32le(ICON_COLOR_LITERAL)));
+  a.emit(ins(OPG.NewObjectWithBufferLong, 26, u32le(literals.iconColorShape), u32le(literals.iconColorLit)));
   loadString(a, 27, g.bell);
   a.emit(ins(OPG.PutOwnBySlotIdx, 26, 27, 0));
   a.emit(ins(OPG.PutOwnBySlotIdx, 26, 4, 1));               // variant: undefined (the literal has null)
@@ -1338,7 +1581,7 @@ function feedbackSheetLiveBody({ g, selfIndex, modules, titles }) {
   loadString(a, 28, g[LIST_MODE_ID]);                      // label 'sorted'
   a.label('Bicon');
   a.emit(ins(OPG.Call3, 26, 15, 4, 16, 26));               // <CursorIcon/>
-  a.emit(ins(OPG.NewObjectWithBuffer, 27, u16le(9332), u16le(TOOLBAR_BUTTON_LITERAL)));
+  emitNewObjectWithBuffer(b => a.emit(b), 27, literals.toolbarButtonShape, literals.toolbarButtonLit);
   a.emit(ins(OPG.PutOwnBySlotIdx, 27, 28, 1));              // accessibilityLabel
   a.emit(ins(OPG.PutOwnBySlotIdx, 27, 25, 2));              // onPress
   a.emit(ins(OPG.PutOwnBySlotIdx, 27, 26, 3));              // icon
@@ -1346,12 +1589,12 @@ function feedbackSheetLiveBody({ g, selfIndex, modules, titles }) {
   PROP(30, 6, 'isSelected');
   a.jump(OPG.JmpFalse, 'Bonly', 30);
   PROP(31, 6, 'onPress');
-  a.emit(ins(OPG.NewObjectWithBufferLong, 32, u32le(347), u32le(SEARCH_LABEL_LITERAL)));
+  a.emit(ins(OPG.NewObjectWithBufferLong, 32, u32le(literals.idShape), u32le(literals.searchLabelLit)));
   a.emit(ins(OPG.Call2, 32, 14, 4, 32));                   // i18n._({id:'A1taO8'}) "Search"
-  a.emit(ins(OPG.NewObjectWithBuffer, 33, u16le(9332), u16le(TOOLBAR_BUTTON_LITERAL)));
+  emitNewObjectWithBuffer(b => a.emit(b), 33, literals.toolbarButtonShape, literals.toolbarButtonLit);
   a.emit(ins(OPG.PutOwnBySlotIdx, 33, 32, 1));
   a.emit(ins(OPG.PutOwnBySlotIdx, 33, 31, 2));
-  a.emit(ins(OPG.NewObjectWithBufferLong, 34, u32le(8894), u32le(SEARCH_ICON_LITERAL)));
+  a.emit(ins(OPG.NewObjectWithBufferLong, 34, u32le(literals.searchIconShape), u32le(literals.searchIconLit)));
   a.emit(ins(OPG.Call3, 34, 15, 4, 16, 34));
   a.emit(ins(OPG.PutOwnBySlotIdx, 33, 34, 3));
   a.emit(ins(OPG.Call3, 34, 15, 4, 17, 33));               // the original Search button
@@ -1445,7 +1688,7 @@ function feedbackSheetLiveBody({ g, selfIndex, modules, titles }) {
     PROP(24, arrays[i], 'length');
     a.emit(ins(OPG.LoadConstZero, 3));
     a.far(OPG.JStrictEqual, `Askip${i}`, 24, 3);            // empty groups are left out
-    a.emit(ins(OPG.NewObjectWithBufferLong, 8, u32le(SECTION_SHAPE), u32le(SECTION_VALUES)));
+    a.emit(ins(OPG.NewObjectWithBufferLong, 8, u32le(literals.sectionShape), u32le(literals.sectionValues)));
     loadString(a, 9, g[id]);
     a.emit(ins(OPG.PutOwnBySlotIdx, 8, 9, 0));              // id
     emitTitle(a, 9, titles[i], { str: 10, fcc: 11, tmp: 28, codesBase: 29 });
@@ -1472,13 +1715,14 @@ function searchButtonLiveBody(selfIndex) {
   ]);
 }
 
-const SECTION_SHAPE = 378;      // {id, name, agentIds}
-const SECTION_VALUES = 114815;  // as SidebarSectionsView.normalize builds sections
-// SidebarSectionsView.resolve as shipped, +18..+47 (sections param, collapsedSectionIds, env inits).
-// GetById r4, r3, 2, 'sections' ; GetById r8, r3, 3, 'collapsedSectionIds' ; LoadConstUndefined r1 ;
-// StoreNPToEnvironment r2, 0..3, r1
-const RESOLVE_PROLOGUE_ORIGINAL = hex('45 04 03 02 fa de 45 08 03 03 ee 66 93 01 39 02 00 01 39 02 01 01 39 02 02 01 39 02 03 01');
-// toggleSectionCollapsed +43: JmpTrue @50, r2 (the id is one of sections.current()).
+function buildResolvePrologueOriginal(sectionsId, collapsedSectionIdsId) {
+  return Buffer.concat([
+    hex('45 04 03 02'), u16le(sectionsId),
+    hex('45 08 03 03'), u16le(collapsedSectionIdsId),
+    hex('93 01 39 02 00 01 39 02 01 01 39 02 02 01 39 02 03 01'),
+  ]);
+}
+// toggleSectionCollapsed: JmpTrue @+7, r2 (the id is one of sections.current()).
 const TOGGLE_CHECK_ORIGINAL = hex('b0 07 02');
 
 /**
@@ -1493,7 +1737,7 @@ export function listSortEdits(hbcBuffer) {
   // After applyConnectionEntry the donor entry reads "lastMessageAt" (exactly once).
   const anchors = connectionAnchors(buf, L, LIST_SORT_FIELD);
   if (anchors.error) return null;
-  const { sid, recency } = anchors;
+  const { sid, recency, settings, profile: settingsProfile } = anchors;
   const R = rel => recency.offset + rel;
   const donor = sid.donor;
   if (stringIsPlain(buf, L, donor)) return null;
@@ -1503,7 +1747,10 @@ export function listSortEdits(hbcBuffer) {
   const at = (abs, bytes) => buf.subarray(abs, abs + bytes.length).equals(bytes);
   if (!at(R(6), ins(OPX.LoadConstString, 3, u16le(sid.activity)))) return null;
   if (!at(R(10), Buffer.from([OP.JStrictEqual, 108, 3, 4]))) return null;
-  if (!at(R(131), ins(OPX.GetByIdLong, 4, 2, 6, u32le(sid.localActivityAt)))) return null;
+  const localActIns = sid.localActivityAt < 65536
+    ? ins(OPX.GetById, 4, 2, 6, u16le(sid.localActivityAt))
+    : ins(OPX.GetByIdLong, 4, 2, 6, u32le(sid.localActivityAt));
+  if (!at(R(131), localActIns)) return null;
   if (!at(R(147), ins(OPX.GetById, 3, 2, 4, u16le(sid.lastActivityAt)))) return null;
   const g = liveStrings(buf, L);
   if (!g) return null;
@@ -1512,11 +1759,14 @@ export function listSortEdits(hbcBuffer) {
   const fsid = findStringIds(buf, L, names);
   for (const name of names) if (fsid.get(name).length !== 1) return null;
   const one = name => fsid.get(name)[0];
-  const byName = (name, size) => findFunctions(buf, L, new Map([[one(name), name]])).get(name)?.filter(f => f.size === size) || [];
-  const normalizeFns = byName('normalize', 451);
-  const resolveFns = byName('resolve', 199);
-  const feedback = byName('FeedbackSheet', 2698);
-  const toggleFns = byName('toggleSectionCollapsed', 126);
+  const byName = (name, sizes) => {
+    const allowed = new Set(sizes);
+    return findFunctions(buf, L, new Map([[one(name), name]])).get(name)?.filter(f => allowed.has(f.size)) || [];
+  };
+  const normalizeFns = byName('normalize', [451]);
+  const resolveFns = byName('resolve', [199]);
+  const feedback = byName('FeedbackSheet', [2698, 2706]);
+  const toggleFns = byName('toggleSectionCollapsed', [126, 130]);
   if (normalizeFns.length !== 1 || resolveFns.length !== 1 || feedback.length !== 1 || toggleFns.length !== 1) return null;
   const normalize = normalizeFns[0], resolve = resolveFns[0], fs = feedback[0], toggle = toggleFns[0];
   if (fs.index >= 65536) return null;
@@ -1525,29 +1775,32 @@ export function listSortEdits(hbcBuffer) {
   if (!fsHeader || fsHeader.frame < 40 || fsHeader.numRegs !== 2 || fsHeader.nonPtrRegs !== 4) return null;
   const searchHeader = homeBellAnchors(buf, L);
   if (searchHeader.error) return null;
-  const search = searchHeader.search;
+  const { search, bellLayout } = searchHeader;
   const sHeader = functionHeader(buf, L, search.index);
   if (!sHeader || sHeader.frame < 6 || sHeader.numRegs !== 1 || sHeader.nonPtrRegs !== 1) return null;
   const rHeader = functionHeader(buf, L, recency.index);
   if (!rHeader || rHeader.frame < 9 || rHeader.numRegs !== 1 || rHeader.nonPtrRegs !== 1) return null;
 
-  // normalize +268 builds {id, name, agentIds} from the same literal.
-  if (!at(normalize.offset + 268, Buffer.concat([Buffer.from([OP.NewObjectWithBufferLong, 14]), u32le(SECTION_SHAPE), u32le(SECTION_VALUES)]))) return null;
-  // resolve: +3 LoadParam r3,1; +18.. as above; +48 GetByIdShort r3, r4, 4, 'length'.
-  if (!at(resolve.offset + 3, hex('89 03 01')) || !at(resolve.offset + 18, RESOLVE_PROLOGUE_ORIGINAL) || !at(resolve.offset + 48, hex('44 03 04 04'))) return null;
-  if (buf.readUInt16LE(resolve.offset + 22) !== g.sections) return null;
-  // toggleSectionCollapsed: +13 GetById r3, r4, 0, 'sections'; +43 JmpTrue @50; +50 currentCollapsedSections.
-  if (!at(toggle.offset + 43, TOGGLE_CHECK_ORIGINAL) || buf.readUInt16LE(toggle.offset + 17) !== g.sections
-    || buf.readUInt16LE(toggle.offset + 54) !== g.currentCollapsedSections) return null;
+  // normalize +268 builds {id, name, agentIds}.
+  const sectionShape = findShapeByKeys(buf, L, ['id', 'name', 'agentIds']);
+  if (sectionShape === null || buf[normalize.offset + 268] !== OP.NewObjectWithBufferLong || buf[normalize.offset + 269] !== 14) return null;
+  if (buf.readUInt32LE(normalize.offset + 270) !== sectionShape) return null;
+  const sectionValues = buf.readUInt32LE(normalize.offset + 274);
+  const resolvePrologueOriginal = buildResolvePrologueOriginal(g.sections, g.collapsedSectionIds);
+  // resolve: +3 LoadParam r3,1; +18..+47; +48 GetByIdShort r3, r4, 4, 'length'.
+  if (!at(resolve.offset + 3, hex('89 03 01')) || !at(resolve.offset + 18, resolvePrologueOriginal) || !at(resolve.offset + 48, hex('44 03 04 04'))) return null;
+  // toggleSectionCollapsed: +13 GetById r3, r4, 0, 'sections'; +43/+45 JmpTrue; +50/+52 currentCollapsedSections.
+  const toggleCheckRel = toggle.size === 130 ? 45 : 43;
+  const toggleCurrSidRel = toggle.size === 130 ? 56 : 54;
+  if (!at(toggle.offset + toggleCheckRel, TOGGLE_CHECK_ORIGINAL) || buf.readUInt16LE(toggle.offset + 17) !== g.sections
+    || buf.readUInt16LE(toggle.offset + toggleCurrSidRel) !== g.currentCollapsedSections) return null;
   // The bell (applyHomeBarBell) is in place.
-  const settings = findUniqueFunction(buf, L, 'SettingsSheet', 4376);
-  if (!settings) return null;
-  const noopIndex = buf.readUInt32LE(settings.offset + 3795);
-  const bell = searchButtonBody(searchHeader.sid, noopIndex);
+  const noopIndex = buf.readUInt32LE(settings.offset + settingsProfile.onPressIdxAt);
+  const bell = searchButtonBody(searchHeader.sid, noopIndex, bellLayout);
   if (!at(search.offset, bell.body)) return null;
   // The literals (B) reuses, as the bell uses them.
   const medium = findStringIds(buf, L, new Set(['medium'])).get('medium');
-  if (medium.length !== 1 || medium[0] >= 65536 || !at(L.lvOff + ICON_COLOR_LITERAL, Buffer.concat([hex('05 51'), u16le(medium[0])]))) return null;
+  if (medium.length !== 1 || medium[0] >= 65536 || !at(L.lvOff + bellLayout.iconColorLit, Buffer.concat([hex('05 51'), u16le(medium[0])]))) return null;
 
   // Metro modules reached through __r.
   const factories = metroModuleIds(buf, L, g);
@@ -1570,23 +1823,24 @@ export function listSortEdits(hbcBuffer) {
   const prologue = Buffer.concat([
     ins(OPG.CreateClosure, 4, 2, u16le(fs.index)),
     ins(OPG.Call1, 4, 4, 3),                               // FeedbackSheet.call(params)
-    RESOLVE_PROLOGUE_ORIGINAL.subarray(6, 14),              // collapsedSectionIds; r1 = undefined
+    resolvePrologueOriginal.subarray(6, 14),                // collapsedSectionIds; r1 = undefined
   ]);
+  const literals = { ...bellLayout, sectionShape, sectionValues };
   let edits, titles;
   try {
     edits = [
       ...whole('recencyOf: global.sorted ? last message : official recency', recency, recencyLiveBody(g)),
       { label: 'SidebarSectionsView.resolve: sections <- FeedbackSheet.call(params)', offset: resolve.offset + 18,
-        original: Buffer.from(RESOLVE_PROLOGUE_ORIGINAL),
-        patched: Buffer.concat([prologue, Buffer.alloc(RESOLVE_PROLOGUE_ORIGINAL.length - prologue.length, OP.AsyncBreakCheck)]) },
-      { label: 'toggleSectionCollapsed: fold any id', offset: toggle.offset + 43,
+        original: Buffer.from(resolvePrologueOriginal),
+        patched: Buffer.concat([prologue, Buffer.alloc(resolvePrologueOriginal.length - prologue.length, OP.AsyncBreakCheck)]) },
+      { label: 'toggleSectionCollapsed: fold any id', offset: toggle.offset + toggleCheckRel,
         original: Buffer.from(TOGGLE_CHECK_ORIGINAL), patched: hex('ae 07 7e') },
       ...whole('SearchButton: FeedbackSheet(props, 1)', search, searchButtonLiveBody(fs.index)),
     ];
     titles = {};
     for (const [lang, list] of Object.entries(LIST_GROUP_TITLES)) {
       titles[lang] = whole(`FeedbackSheet -> ${lang} list arrangement`, fs,
-        feedbackSheetLiveBody({ g, selfIndex: fs.index, modules, titles: list }));
+        feedbackSheetLiveBody({ g, selfIndex: fs.index, modules, titles: list, literals }));
     }
   } catch {
     return null;
@@ -1648,53 +1902,81 @@ export function applyListSortEdits(buffer, edits) {
 // On Android the Bot list header row is drawn by HomeScreen as JSX:
 //   <>{showSearchInHeader ? <SearchButton onPress={onSearch}/> : null}<NewChatMenuButton/></>
 // (useHomeBarButtons only feeds the iOS native navigation bar). SearchButton (fn
-// "SearchButton", 263 bytes, used only there) renders a toolbar SandButton with a
+// "SearchButton", 263/267 bytes, used only there) renders a toolbar SandButton with a
 // CursorIcon. The bell is added in that row as one more toolbar SandButton, so RN
 // lays it out with the same metrics as Search and "+": it never floats over the
-// list. In place, size preserving, every original byte checked first:
-//
-//   HomeScreen +7489..+7524  always renders SearchButton, with props
-//         {isSelected: showSearchInHeader, onPress: onSearch} (object shape
-//         {isSelected,onPress} already in the bundle) instead of rendering it
-//         only when showSearchInHeader.
-//   SearchButton (whole body)  returns <bell/> or [<bell/>, <search/>]:
-//         bell   = <SandButton variant="toolbar" accessibilityLabel="sort"
-//                   onPress={no-op} icon={<CursorIcon name="bell" size=20
-//                   tone="primary" weight="medium" color={undefined}/>}/>
-//         search = the original Search button (same literals and label).
-//         The React-compiler memo cache (useMemoCache) is dropped; useLingui is
-//         still called unconditionally, so the hook order never changes.
-//         Only r1..r9 are used (r0 is the frame's number register), property
-//         caches reuse SearchButton's own indices.
-//
-// The bell state is baked into the paired bundle: listSortEdits() adds two edits
-// (label 'sort' -> 'sorted', icon tone 'primary' -> undefined and color undefined
-// -> '#C27400' copper; the theme has no copper tone and a tone wins over color) that the companion applies together with the recencyOf edits.
-// The tap is handled by the companion (RokBotBootstrap: label sort/sorted).
+// list. In place, size preserving, every original byte checked first.
 
 const HOME_BELL_LABEL_OFF = 'sort';
 const HOME_BELL_LABEL_ON = 'sorted';
 const HOME_BELL_TONE = 'primary';
 const HOME_BELL_COLOR_ON = '#C27400';   // copper; CursorIcon's `color` wins over `tone`
 const HOME_BELL_ICON = 'bell';
-const SEARCH_ICON_LITERAL = 377125;   // shape 8894 {name:'magnifying-glass', size:20, tone:'primary', weight:'medium'}
-const ICON_COLOR_LITERAL = 152593;    // shape 9325 {name, variant, size, tone, color, weight:'medium'} (SandBarItemPill)
-const SEARCH_LABEL_LITERAL = 376446;  // shape 347 {id:'A1taO8'} ("Search")
-const TOOLBAR_BUTTON_LITERAL = 4075;  // shape 9332 {variant:'toolbar', accessibilityLabel, onPress, icon}
-const SHOW_SEARCH_SHAPE = 11732;      // {isSelected, onPress}
-const ANY_TWO_VALUES = 64774;         // null, int: overwritten by the two PutOwnBySlotIdx
-const HOME_HEADER_REL = 7489;         // HomeScreen
-const HOME_HEADER_END = 7525;
 
-// SearchButton as shipped (pinned recipe; untouched by the earlier rebrand steps).
-const SEARCH_BUTTON_ORIGINAL = hex(
-  '3403003b02030044020200038b000693016e0402010089020144060201cb3b02030144020202f86c02020144070203305e020400d50a02075e05' +
-  '0401ae2102025b0100007ebe05006e020701029700610400078b0001610400021005025e0704023d02480902042e00440809059c9002d7276e02' +
-  '080902d30a07025e090402ae2e3b02030444080206b63b020303440702070b0202be22000025c105006f02080107028b000261040002100902' +
-  '5e020403d51202065e020404d50a02055e020405ae443b07030444080706b63b030302440703082501037424eb0f5203050152030602520309' +
-  '036f03080107038b0003610400068b0004610400058b0005610400031002037602');
-// HomeScreen +7489..+7524: LoadConstNull r87; JmpFalse r40 ->+7525; jsx; SearchButton; {onPress}; Call3 -> r87.
-const HOME_HEADER_ORIGINAL = hex('9457b2222844585681b63b330c434554338abba70133300d06fd52334c006f5758045433');
+const BELL_PROFILES = {
+  263: {
+    homeSize: 11585,
+    homeHeaderRel: 7489,
+    homeHeaderEnd: 7525,
+    homeHeaderOriginal: hex('9457b2222844585681b63b330c434554338abba70133300d06fd52334c006f5758045433'),
+    searchButtonOriginal: hex(
+      '3403003b02030044020200038b000693016e0402010089020144060201cb3b02030144020202f86c02020144070203305e020400d50a02075e05' +
+      '0401ae2102025b0100007ebe05006e020701029700610400078b0001610400021005025e0704023d02480902042e00440809059c9002d7276e02' +
+      '080902d30a07025e090402ae2e3b02030444080206b63b020303440702070b0202be22000025c105006f02080107028b000261040002100902' +
+      '5e020403d51202065e020404d50a02055e020405ae443b07030444080706b63b030302440703082501037424eb0f5203050152030602520309' +
+      '036f03080107038b0003610400068b0004610400058b0005610400031002037602'),
+    iconColorShape: 9325,
+    iconColorLit: 152593,
+    searchLabelLit: 376446,
+    searchIconShape: 8894,
+    searchIconLit: 377125,
+    toolbarButtonShape: 9332,
+    toolbarButtonLit: 4075,
+    showSearchShape: 11732,
+    anyTwoValues: 64774,
+    anyTwoTag: 0x01,
+    buildHeader: (sid, showSearchShape, anyTwoValues) => Buffer.concat([
+      ins(OPB.GetByIdShort, 88, 86, 129, sid.jsx),
+      hex('3b 33 0c 43'),
+      hex('45 54 33 8a bb a7'),
+      ins(OPB.NewObjectWithBuffer, 51, u16le(showSearchShape), u16le(anyTwoValues)),
+      ins(OPB.PutOwnBySlotIdx, 51, 40, 0),
+      ins(OPB.PutOwnBySlotIdx, 51, 76, 1),
+      hex('6f 57 58 04 54 33'),
+    ]),
+  },
+  267: {
+    homeSize: 12357,
+    homeHeaderRel: 7867,
+    homeHeaderEnd: 7907,
+    homeHeaderOriginal: hex('9450b2264e445a5885b53b560b454559568e8b5c0256920d0000b3060100525649006f505a045956'),
+    searchButtonOriginal: hex(
+      '3403003b02030044020200088b000693016e0402010089020144060201cb3b02030144020202f76c02020144070203335e020400d50a02075e05' +
+      '0401ae2102025e010000d6fa05006e020701029700610400078b0001610400021005025e0704023d02480902043100440809059f90021d296e02' +
+      '080902d30a07025e090402ae2e3b02030444080206b53b020303440702070702026624000081fd05006f02080107028b000261040002100902' +
+      '5e020403d51202065e020404d50a02055e020405ae483b07030444080706b53b03030244070308250203252600001aea05005203050152030602520309' +
+      '036f03080107038b0003610400068b0004610400058b0005610400031002037602'),
+    iconColorShape: 9758,
+    iconColorLit: 148164,
+    searchLabelLit: 391894,
+    searchIconShape: 9318,
+    searchIconLit: 392577,
+    toolbarButtonShape: 9765,
+    toolbarButtonLit: 387610,
+    showSearchShape: 12487,
+    anyTwoValues: 11,
+    anyTwoTag: 0x02,
+    buildHeader: (sid, showSearchShape, anyTwoValues) => Buffer.concat([
+      ins(OPB.GetByIdShort, 90, 88, 133, sid.jsx),
+      hex('3b 56 0b 45'),
+      ins(OPB.GetById, 89, 86, 142, u16le(sid.SearchButton)),
+      ins(OPB.NewObjectWithBuffer, 86, u16le(showSearchShape), u16le(anyTwoValues)),
+      ins(OPB.PutOwnBySlotIdx, 86, 78, 0),
+      ins(OPB.PutOwnBySlotIdx, 86, 73, 1),
+      hex('6f 50 5a 04 59 56'),
+    ]),
+  },
+};
 
 const OPB = {
   NewObjectWithBuffer: 1, NewArray: 8, GetParentEnvironment: 52, LoadFromEnvironment: 59, GetByIdShort: 68,
@@ -1715,15 +1997,28 @@ function homeBellAnchors(buf, L) {
   for (const name of ['onPress', 'useLingui', '_', 'jsx', 'CursorIcon', 'SandButton']) {
     if (sid[name] >= 256) return { error: `string "${name}" needs GetById` };
   }
-  const search = findUniqueFunction(buf, L, 'SearchButton', 263);
+  const search = findUniqueFunction(buf, L, 'SearchButton', Object.keys(BELL_PROFILES).map(Number));
   if (!search) return { error: 'SearchButton not found exactly once' };
-  const home = findUniqueFunction(buf, L, 'HomeScreen', 11585);
+  const P = BELL_PROFILES[search.size];
+  const home = findUniqueFunction(buf, L, 'HomeScreen', P.homeSize);
   if (!home) return { error: 'HomeScreen not found exactly once' };
-  return { sid, search, home };
+  const idShape = findShapeByKeys(buf, L, ['id']);
+  if (idShape === null) return { error: '{id} shape not found' };
+  const bellLayout = {
+    idShape,
+    iconColorShape: P.iconColorShape,
+    iconColorLit: P.iconColorLit,
+    searchLabelLit: P.searchLabelLit,
+    searchIconShape: P.searchIconShape,
+    searchIconLit: P.searchIconLit,
+    toolbarButtonShape: P.toolbarButtonShape,
+    toolbarButtonLit: P.toolbarButtonLit,
+  };
+  return { sid, search, home, profile: P, bellLayout };
 }
 
 /** The bell + search body for SearchButton; `rel` gives the label/tone instruction offsets. */
-function searchButtonBody(sid, noopIndex, { label = HOME_BELL_LABEL_OFF, color = null } = {}) {
+function searchButtonBody(sid, noopIndex, bellLayout, { label = HOME_BELL_LABEL_OFF, color = null } = {}) {
   const parts = [];
   const rel = {};
   let pos = 0;
@@ -1743,7 +2038,7 @@ function searchButtonBody(sid, noopIndex, { label = HOME_BELL_LABEL_OFF, color =
   emit(ins(OPB.LoadFromEnvironment, 2, 3, 2));
   emit(ins(OPB.GetByIdShort, 3, 2, 8, sid.SandButton));
   // bell icon + button -> r5
-  emit(ins(OP.NewObjectWithBufferLong, 2, u32le(9325), u32le(ICON_COLOR_LITERAL)));
+  emit(ins(OP.NewObjectWithBufferLong, 2, u32le(bellLayout.iconColorShape), u32le(bellLayout.iconColorLit)));
   emit(ins(OPB.LoadConstString, 4, u16le(sid[HOME_BELL_ICON])));
   emit(ins(OPB.PutOwnBySlotIdx, 2, 4, 0));                       // name = 'bell'
   emit(ins(OPB.LoadConstUndefined, 4));
@@ -1757,7 +2052,7 @@ function searchButtonBody(sid, noopIndex, { label = HOME_BELL_LABEL_OFF, color =
     : Buffer.from([OPB.LoadConstUndefined, 4, OP.AsyncBreakCheck, OP.AsyncBreakCheck]), 'color');
   emit(ins(OPB.PutOwnBySlotIdx, 2, 4, 4));                       // color: undefined (off) / copper (on)
   emit(ins(OPB.Call3, 2, 8, 1, 9, 2));                           // <CursorIcon .../>
-  emit(ins(OPB.NewObjectWithBuffer, 4, u16le(9332), u16le(TOOLBAR_BUTTON_LITERAL)));
+  emitNewObjectWithBuffer(emit, 4, bellLayout.toolbarButtonShape, bellLayout.toolbarButtonLit);
   emit(ins(OPB.LoadConstString, 5, u16le(sid[label])), 'label');
   emit(ins(OPB.PutOwnBySlotIdx, 4, 5, 1));                       // accessibilityLabel
   emit(ins(OPB.PutOwnBySlotIdx, 4, 6, 2));                       // onPress = no-op
@@ -1769,12 +2064,12 @@ function searchButtonBody(sid, noopIndex, { label = HOME_BELL_LABEL_OFF, color =
   const jf = pos;
   emit(Buffer.from([OPB.JmpFalse, 0, 4]));
   emit(ins(OPB.GetByIdShort, 6, 2, 1, sid.onPress));
-  emit(ins(OP.NewObjectWithBufferLong, 2, u32le(347), u32le(SEARCH_LABEL_LITERAL)));
+  emit(ins(OP.NewObjectWithBufferLong, 2, u32le(bellLayout.idShape), u32le(bellLayout.searchLabelLit)));
   emit(ins(OPB.Call2, 2, 7, 1, 2));                              // i18n._({id:'A1taO8'})
-  emit(ins(OPB.NewObjectWithBuffer, 4, u16le(9332), u16le(TOOLBAR_BUTTON_LITERAL)));
+  emitNewObjectWithBuffer(emit, 4, bellLayout.toolbarButtonShape, bellLayout.toolbarButtonLit);
   emit(ins(OPB.PutOwnBySlotIdx, 4, 2, 1));
   emit(ins(OPB.PutOwnBySlotIdx, 4, 6, 2));
-  emit(ins(OP.NewObjectWithBufferLong, 2, u32le(8894), u32le(SEARCH_ICON_LITERAL)));
+  emit(ins(OP.NewObjectWithBufferLong, 2, u32le(bellLayout.searchIconShape), u32le(bellLayout.searchIconLit)));
   emit(ins(OPB.Call3, 2, 8, 1, 9, 2));
   emit(ins(OPB.PutOwnBySlotIdx, 4, 2, 3));
   emit(ins(OPB.Call3, 2, 8, 1, 3, 4));                           // r2 = original Search button
@@ -1801,46 +2096,45 @@ export function applyHomeBarBell(hbcBuffer) {
   const buf = Buffer.from(hbcBuffer);
   const a = homeBellAnchors(buf, L);
   if (a.error) return skip(a.error);
-  const { sid, search, home } = a;
+  const { sid, search, home, profile: P, bellLayout } = a;
   const expectAt = (abs, bytes) => buf.subarray(abs, abs + bytes.length).equals(bytes);
 
-  if (!expectAt(search.offset, SEARCH_BUTTON_ORIGINAL)) return skip('SearchButton bytes differ');
-  if (!expectAt(home.offset + HOME_HEADER_REL, HOME_HEADER_ORIGINAL)) return skip('HomeScreen header bytes differ');
+  if (!expectAt(search.offset, P.searchButtonOriginal)) return skip('SearchButton bytes differ');
+  if (!expectAt(home.offset + P.homeHeaderRel, P.homeHeaderOriginal)) return skip('HomeScreen header bytes differ');
   // The literals the new code reuses, as SearchButton itself uses them.
-  if (!expectAt(search.offset + 62, Buffer.concat([Buffer.from([OP.NewObjectWithBufferLong, 2]), u32le(347), u32le(SEARCH_LABEL_LITERAL)]))) return skip('search label literal moved');
-  if (!expectAt(search.offset + 147, Buffer.concat([Buffer.from([OP.NewObjectWithBufferLong, 2]), u32le(8894), u32le(SEARCH_ICON_LITERAL)]))) return skip('search icon literal moved');
-  if (!expectAt(search.offset + 213, Buffer.concat([Buffer.from([OPB.NewObjectWithBuffer, 3]), u16le(9332), u16le(TOOLBAR_BUTTON_LITERAL)]))) return skip('toolbar button literal moved');
+  if (!expectAt(search.offset + 62, Buffer.concat([Buffer.from([OP.NewObjectWithBufferLong, 2]), u32le(bellLayout.idShape), u32le(bellLayout.searchLabelLit)]))) return skip('search label literal moved');
+  if (!expectAt(search.offset + 147, Buffer.concat([Buffer.from([OP.NewObjectWithBufferLong, 2]), u32le(bellLayout.searchIconShape), u32le(bellLayout.searchIconLit)]))) return skip('search icon literal moved');
+  const expectedToolbarIns = (bellLayout.toolbarButtonShape < 65536 && bellLayout.toolbarButtonLit < 65536)
+    ? Buffer.concat([Buffer.from([OPB.NewObjectWithBuffer, 3]), u16le(bellLayout.toolbarButtonShape), u16le(bellLayout.toolbarButtonLit)])
+    : Buffer.concat([Buffer.from([OP.NewObjectWithBufferLong, 3]), u32le(bellLayout.toolbarButtonShape), u32le(bellLayout.toolbarButtonLit)]);
+  if (!expectAt(search.offset + 213, expectedToolbarIns)) return skip('toolbar button literal moved');
   // {name,variant,size,tone,color,weight} values: null x5, 'medium' (SandBarItemPill +346 uses it the same way).
   const medium = findStringIds(buf, L, new Set(['medium'])).get('medium');
-  if (medium.length !== 1 || medium[0] >= 65536 || !expectAt(L.lvOff + ICON_COLOR_LITERAL, Buffer.concat([hex('05 51'), u16le(medium[0])]))) {
+  if (medium.length !== 1 || medium[0] >= 65536 || !expectAt(L.lvOff + bellLayout.iconColorLit, Buffer.concat([hex('05 51'), u16le(medium[0])]))) {
     return skip('icon colour literal differs');
   }
+  const showSearchKeys = shapeKeys(buf, L, P.showSearchShape);
+  if (!showSearchKeys || showSearchKeys.join() !== 'isSelected,onPress') return skip('showSearch shape differs');
+  if (buf[L.lvOff + P.anyTwoValues] !== P.anyTwoTag) return skip('two-value literal differs');
   // The no-op onPress left by applyConnectionEntry (LoadConstUndefined r0; Ret r0; AsyncBreakCheck...).
-  const settings = findUniqueFunction(buf, L, 'SettingsSheet', 4376);
+  const settings = findUniqueFunction(buf, L, 'SettingsSheet', Object.keys(SETTINGS_PROFILES).map(Number));
   if (!settings) return skip('SettingsSheet not found exactly once');
-  const noopIndex = buf.readUInt32LE(settings.offset + 3795);
+  const sp = SETTINGS_PROFILES[settings.size];
+  const noopIndex = buf.readUInt32LE(settings.offset + sp.onPressIdxAt);
   const noop = functionInfo(buf, L, noopIndex);
   if (!expectAt(noop.offset, Buffer.concat([hex('93 00 76 00'), Buffer.alloc(noop.size - 4, OP.AsyncBreakCheck)]))) {
     return skip('no-op onPress not found (applyConnectionEntry first)');
   }
 
-  const { body } = searchButtonBody(sid, noopIndex);
+  const { body } = searchButtonBody(sid, noopIndex, bellLayout);
   if (body.length > search.size) return skip('bell body does not fit');
-  const header = Buffer.concat([
-    ins(OPB.GetByIdShort, 88, 86, 129, sid.jsx),                 // as at +7494
-    hex('3b 33 0c 43'),                                          // LoadFromEnvironment r51, r12, 67
-    hex('45 54 33 8a bb a7'),                                    // GetById r84, r51, 138, 'SearchButton'
-    ins(OPB.NewObjectWithBuffer, 51, u16le(SHOW_SEARCH_SHAPE), u16le(ANY_TWO_VALUES)),
-    ins(OPB.PutOwnBySlotIdx, 51, 40, 0),                         // isSelected = showSearchInHeader
-    ins(OPB.PutOwnBySlotIdx, 51, 76, 1),                         // onPress = onSearch
-    hex('6f 57 58 04 54 33'),                                    // Call3 r87, r88, r4, r84, r51
-  ]);
-  if (header.length > HOME_HEADER_END - HOME_HEADER_REL) return skip('header block does not fit');
+  const header = P.buildHeader(sid, P.showSearchShape, P.anyTwoValues);
+  if (header.length > P.homeHeaderEnd - P.homeHeaderRel) return skip('header block does not fit');
 
   const edits = [];
   const write = (label, abs, bytes) => { bytes.copy(buf, abs); edits.push(label); };
-  write('HomeScreen: always render SearchButton {isSelected: search in header, onPress}', home.offset + HOME_HEADER_REL,
-    Buffer.concat([header, Buffer.alloc(HOME_HEADER_END - HOME_HEADER_REL - header.length, OP.AsyncBreakCheck)]));
+  write('HomeScreen: always render SearchButton {isSelected: search in header, onPress}', home.offset + P.homeHeaderRel,
+    Buffer.concat([header, Buffer.alloc(P.homeHeaderEnd - P.homeHeaderRel - header.length, OP.AsyncBreakCheck)]));
   write('SearchButton: bell toolbar button (+ the original Search button)', search.offset,
     Buffer.concat([body, Buffer.alloc(search.size - body.length, OP.AsyncBreakCheck)]));
 

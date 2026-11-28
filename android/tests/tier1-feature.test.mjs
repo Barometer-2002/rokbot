@@ -926,6 +926,67 @@ export async function runTier1Tests(host) {
     assert.deepEqual(offsets, [0, 4 * 1024 * 1024, 8 * 1024 * 1024]);
   });
 
+  test('F14.6: 1.27 single-request POST /api/uploadAttachment returns { path } and supports readback', async () => {
+    const device = await pairTestDevice('F14-Device-6');
+    const payload = Buffer.from('png-127-single-request-payload');
+    const res = await fetch(`${BASE_URL}/api/uploadAttachment`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${device.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        agentId: 'agent-default',
+        filename: 'photo-127.png',
+        bytesBase64: payload.toString('base64')
+      })
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.path, 'file:///data/agents/agent-default/attachments/photo-127.png');
+
+    const readRes = await fetch(`${BASE_URL}/connect/attachment`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${device.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: data.path })
+    });
+    assert.equal(readRes.status, 200);
+    const readData = await readRes.json();
+    assert.equal(readData.mime, 'image/png');
+    assert.equal(Buffer.from(readData.base64, 'base64').toString('utf-8'), payload.toString('utf-8'));
+
+    const imgRes = await fetch(`${BASE_URL}/api/readAttachmentImage`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${device.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: data.path })
+    });
+    assert.equal(imgRes.status, 200);
+    const imgData = await imgRes.json();
+    assert.equal(imgData.dataUrl, `data:image/png;base64,${payload.toString('base64')}`);
+  });
+
+  test('F14.7: 1.27 POST /api/uploadAttachment validates missing fields, traversal filename, and invalid base64', async () => {
+    const device = await pairTestDevice('F14-Device-7');
+    const headers = { 'Authorization': `Bearer ${device.token}`, 'Content-Type': 'application/json' };
+    const missing = await fetch(`${BASE_URL}/api/uploadAttachment`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ agentId: 'agent-default', filename: 'x.png' })
+    });
+    assert.equal(missing.status, 400);
+
+    const traversal = await fetch(`${BASE_URL}/api/uploadAttachment`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ agentId: 'agent-default', filename: '../evil.png', bytesBase64: Buffer.from('x').toString('base64') })
+    });
+    assert.equal(traversal.status, 400);
+
+    const badB64 = await fetch(`${BASE_URL}/api/uploadAttachment`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ agentId: 'agent-default', filename: 'x.png', bytesBase64: '!!!' })
+    });
+    assert.equal(badB64.status, 400);
+  });
+
   // ==========================================
   // F15: Attachment Readback & Preview (5 tests)
   // ==========================================

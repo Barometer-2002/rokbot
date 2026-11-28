@@ -61,7 +61,11 @@ import { Notifications } from "./notifications.mjs";
 import { NotificationSettings } from './notification-settings.mjs';
 import { PushService } from "./push-service.mjs";
 import { Connectors, connectorApiMethods, mobileConnectorMethods } from "./connectors.mjs";
-import { attachmentDataUrl } from "./attachments.mjs";
+import {
+  attachmentDataUrl,
+  UPLOAD_ATTACHMENT_JSON_LIMIT,
+  uploadAttachmentViaChunks,
+} from "./attachments.mjs";
 import { DeviceConnections, proxyHttp, proxyWebSocket } from "./proxy.mjs";
 import { proxyLocalExec } from "./local-exec-proxy.mjs";
 import { handleUpdateProxy, normalizeSelfOrigins } from "./update-proxy.mjs";
@@ -1485,6 +1489,18 @@ export async function createSelfHostServer(options = {}) {
           hostCall: internalHostClient(hostUrl, internalToken),
           origin: webhookOrigin(request, mainOrigin),
         }));
+      }
+      if (path === "/api/uploadAttachment") {
+        const input = await jsonBody(request, UPLOAD_ATTACHMENT_JSON_LIMIT);
+        const result = await uploadAttachmentViaChunks(
+          input,
+          internalHostClient(hostUrl, internalToken),
+        );
+        return sendJson(
+          response,
+          200,
+          rewriteSharingUrls(tickets.rewrite(result, found.id, origin), mainOrigin),
+        );
       }
       return proxyHttp(request, response, {
         target: hostUrl,

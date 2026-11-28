@@ -410,6 +410,23 @@ export class MockHostServer {
     return this.transcripts.get(agentId);
   }
 
+  _commitAttachment(agentId, filename, finalBuffer) {
+    const committedPath = this.realHostProtocol
+      ? `/data/runtime/host-data/agents/${agentId}/attachments/${filename}`
+      : `file:///data/agents/${agentId}/attachments/${filename}`;
+    const storeKey = committedPath.startsWith('file://') ? committedPath : `file://${committedPath}`;
+
+    let mime = 'application/octet-stream';
+    if (/\.png$/i.test(filename)) mime = 'image/png';
+    else if (/\.(jpe?g)$/i.test(filename)) mime = 'image/jpeg';
+    else if (/\.webp$/i.test(filename)) mime = 'image/webp';
+    else if (/\.gif$/i.test(filename)) mime = 'image/gif';
+    else if (/\.mp4$/i.test(filename)) mime = 'video/mp4';
+
+    this.committedAttachments.set(storeKey, { buffer: finalBuffer, mime, filename });
+    return committedPath;
+  }
+
   _classifyAttachmentKind(fileName, urlOrPath) {
     const classifyOne = raw => {
       const target = String(raw || '').trim().toLowerCase();
@@ -1921,25 +1938,50 @@ export class MockHostServer {
         // Assemble final buffer
         upload.chunks.sort((a, b) => a.offset - b.offset);
         const finalBuffer = Buffer.concat(upload.chunks.map(c => c.buffer));
-        const committedPath = this.realHostProtocol
-          ? `/data/runtime/host-data/agents/${agentId}/attachments/${filename}`
-          : `file:///data/agents/${agentId}/attachments/${filename}`;
-        const storeKey = committedPath.startsWith('file://') ? committedPath : `file://${committedPath}`;
-
-        let mime = 'application/octet-stream';
-        if (/\.png$/i.test(filename)) mime = 'image/png';
-        else if (/\.(jpe?g)$/i.test(filename)) mime = 'image/jpeg';
-        else if (/\.webp$/i.test(filename)) mime = 'image/webp';
-        else if (/\.gif$/i.test(filename)) mime = 'image/gif';
-        else if (/\.mp4$/i.test(filename)) mime = 'video/mp4';
-
-        this.committedAttachments.set(storeKey, { buffer: finalBuffer, mime, filename });
+        const committedPath = this._commitAttachment(agentId, filename, finalBuffer);
         this.attachmentUploads.delete(uploadId);
 
         return this._json(res, 200, { committedPath });
       }
 
       return this._json(res, 200, {});
+    }
+
+    // Single-request Attachment Upload (1.27+ RN client): POST /api/uploadAttachment
+    if (pathname === '/api/uploadAttachment' && method === 'POST') {
+      const raw = await this._readBody(req);
+      let body;
+      try {
+        body = JSON.parse(raw.toString('utf-8'));
+      } catch (_) {
+        return this._json(res, 400, { error: 'Invalid JSON' });
+      }
+
+      const { agentId, filename, bytesBase64 } = body;
+      if (!agentId || !filename || typeof bytesBase64 !== 'string' || !bytesBase64) {
+        return this._json(res, 400, { error: 'Missing required attachment fields' });
+      }
+      if (typeof filename !== 'string' || filename.length > 220 || filename === '.' || filename === '..' || /[\\/\x00-\x1f\x7f]/.test(filename)) {
+        return this._json(res, 400, { error: 'Invalid filename' });
+      }
+
+      const normalized = bytesBase64.replace(/\s+/g, '');
+      if (normalized.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(normalized)) {
+        return this._json(res, 400, { error: 'Invalid base64 payload' });
+      }
+      const buffer = Buffer.from(normalized, 'base64');
+      if (buffer.length === 0) {
+        return this._json(res, 400, { error: 'Attachment is empty' });
+      }
+
+      const isVideo = /\.(mp4|mov|webm|mkv|avi|m4v|mpeg|mpg|ogv)$/i.test(filename);
+      const limit = isVideo ? 200 * 1024 * 1024 : 25 * 1024 * 1024;
+      if (buffer.length > limit) {
+        return this._json(res, 413, { error: `File size exceeds ${isVideo ? '200 MB' : '25 MB'} limit` });
+      }
+
+      const committedPath = this._commitAttachment(agentId, filename, buffer);
+      return this._json(res, 200, { path: committedPath });
     }
 
     // Attachment readback: POST /connect/attachment
@@ -2516,6 +2558,25 @@ export class MockHostServer {
         bytesBase64: slice.toString('base64'),
         totalSize: item.buffer.length,
         mime: item.mime,
+      });
+    }
+
+    // Image attachment readback (RN 1.27+): POST /api/readAttachmentImage
+    if (pathname === '/api/readAttachmentImage' && method === 'POST') {
+      const raw = await this._readBody(req);
+      let body = {};
+      try { body = JSON.parse(raw.toString('utf-8') || '{}'); } catch (_) {
+        return this._json(res, 400, { error: 'Invalid JSON' });
+      }
+      const rawPath = String(body.path || '');
+      if (rawPath.includes('..')) {
+        return this._json(res, 403, { error: 'Directory traversal forbidden' });
+      }
+      const key = rawPath.startsWith('file://') ? rawPath : `file://${rawPath}`;
+      const item = this.committedAttachments.get(key);
+      if (!item) return this._json(res, 404, { error: 'Attachment not found' });
+      return this._json(res, 200, {
+        dataUrl: `data:${item.mime};base64,${item.buffer.toString('base64')}`,
       });
     }
 

@@ -19,36 +19,42 @@ import { Closure, Env, HbcVm, functionAt, parseHbc, stringAt } from './hbc-vm.mj
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const SRC = path.join(PROJECT_ROOT, 'android/companion/src/main/java/dev/rokbot/nativeapp');
 
-function resolveXapk() {
-  if (process.env.ROKBOT_ANDROID_TEST_XAPK !== undefined) {
-    const p = process.env.ROKBOT_ANDROID_TEST_XAPK.trim();
+function resolveXapk(name = 'grok-bot-1.26.0.xapk', envName = 'ROKBOT_ANDROID_TEST_XAPK') {
+  if (process.env[envName] !== undefined) {
+    const p = process.env[envName].trim();
     return p && fs.existsSync(p) ? p : null;
   }
   return [
-    path.join(PROJECT_ROOT, 'inputs/android/grok-bot-1.26.0.xapk'),
-    '/Volumes/ORICO/grokbot/inputs/android/grok-bot-1.26.0.xapk',
-    path.join(process.env.HOME || '', '.cache/rokbot-inputs/grok-bot-1.26.0.xapk'),
+    path.join(PROJECT_ROOT, 'inputs/android', name),
+    path.join('/Users/hongfaqiu/workspace/rokbot/inputs/android', name),
+    path.join('/Volumes/ORICO/grokbot/inputs/android', name),
+    path.join(process.env.HOME || '', '.cache/rokbot-inputs', name),
   ].find(p => fs.existsSync(p)) || null;
 }
 const XAPK = resolveXapk();
 const skip = !XAPK && 'Official grok-bot-1.26.0.xapk not found; set ROKBOT_ANDROID_TEST_XAPK';
+const XAPK_127 = resolveXapk('grok-bot-1.27.0.xapk', 'ROKBOT_ANDROID_TEST_XAPK_127');
+const skip127 = !XAPK_127 && 'Official grok-bot-1.27.0.xapk not found; set ROKBOT_ANDROID_TEST_XAPK_127';
 
 const footerOk = buf =>
   buf.subarray(buf.length - 20).equals(crypto.createHash('sha1').update(buf.subarray(0, buf.length - 20)).digest());
 
-let cached;
-function loadTemplate() {
-  if (cached) return cached;
-  const xapk = readZip(fs.readFileSync(XAPK));
+const cachedByPath = new Map();
+function loadTemplateFrom(xapkPath) {
+  if (cachedByPath.has(xapkPath)) return cachedByPath.get(xapkPath);
+  const xapk = readZip(fs.readFileSync(xapkPath));
   const base = readZip(entryBytes(xapk.entries.find(e => e.name === 'ai.x.grok.bot.apk')));
   const orig = entryBytes(base.entries.find(e => e.name === 'assets/index.android.bundle'));
   const out = rebrandPinnedHermesResources(synthesizePinnedResources(orig));
   const meta = JSON.parse(out.gatewayTemplateJson.toString('utf8'));
   const live = {};
   for (const lang of ['zh', 'en']) live[lang] = applyListSortEdits(out.gatewayTemplateHbc, [...meta.listSort.edits, ...meta.listSort.titles[lang]]);
-  cached = { hbc: out.gatewayTemplateHbc, meta, report: out.settingsRebrand, live };
-  return cached;
+  const loaded = { hbc: out.gatewayTemplateHbc, meta, report: out.settingsRebrand, live };
+  cachedByPath.set(xapkPath, loaded);
+  return loaded;
 }
+const loadTemplate = () => loadTemplateFrom(XAPK);
+const loadTemplate127 = () => loadTemplateFrom(XAPK_127);
 
 /** Function index by name (+ size) in a bundle. */
 function fnIndex(buf, name, size) {
@@ -194,9 +200,9 @@ test('List arrangement: recencyOf — last message in the grouped mode, official
 });
 
 /** The bell rendered for SearchButton, and its onPress, against RN mocks. */
-function renderBell(buf, { collapsed, isSelected }) {
-  const fsIdx = fnIndex(buf, 'FeedbackSheet', 2698);
-  const searchIdx = fnIndex(buf, 'SearchButton', 263);
+function renderBell(buf, { collapsed, isSelected, feedbackSheetSize = 2698, searchButtonSize = 263, moduleIds = { queries: 4415, session: 2758, agents: 3091 } }) {
+  const fsIdx = fnIndex(buf, 'FeedbackSheet', feedbackSheetSize);
+  const searchIdx = fnIndex(buf, 'SearchButton', searchButtonSize);
   const toggled = [];
   let ids = Array.isArray(collapsed) ? [...collapsed] : collapsed;
   const svc = {
@@ -205,9 +211,9 @@ function renderBell(buf, { collapsed, isSelected }) {
   };
   const hooks = [];
   const modules = {
-    4415: { useCollapsedSectionIdsQuery: () => { hooks.push('collapsed'); return { data: ids }; } },
-    2758: { useSessionService: token => { hooks.push('session'); assert.equal(token, 'AGENTS'); return svc; } },
-    3091: { AgentsService: { token: 'AGENTS' } },
+    [moduleIds.queries]: { useCollapsedSectionIdsQuery: () => { hooks.push('collapsed'); return { data: ids }; } },
+    [moduleIds.session]: { useSessionService: token => { hooks.push('session'); assert.equal(token, 'AGENTS'); return svc; } },
+    [moduleIds.agents]: { AgentsService: { token: 'AGENTS' } },
   };
   const g = { __r: id => { assert.ok(modules[id], `module ${id}`); return modules[id]; } };
   const vm = vmFor(buf, g);
@@ -335,6 +341,132 @@ test('List arrangement: every property cache index of the rewritten bodies is in
       assert.equal(pc, f.size, `${lang} ${name}: decoded exactly to the end of the body`);
       if (name === 'FeedbackSheet') assert.ok(reads > 20 && writes === 3 && f.writeCache >= 1, `${name}: ${reads} reads, ${writes} writes`);
       if (name === 'recencyOf') assert.ok(reads >= 9 && f.readCache >= 9, `${name}: ${reads} reads, ReadCacheSize ${f.readCache}`);
+    }
+  }
+});
+
+test('List arrangement (1.27.0): pinned template, VM execution (A/B/C/recencyOf), toggleSectionCollapsed, resolve & cache bounds', { skip: skip127 }, () => {
+  const { hbc, meta, report, live } = loadTemplate127();
+  assert.equal(report.listSort.available, true);
+  assert.deepEqual(report.listSort.modules, { queries: 4542, session: 2873, agents: 3240 });
+  const sort = meta.listSort;
+  assert.equal(sort.field, 'lastMessageAt');
+  assert.equal(sort.live, 1);
+  assert.equal(sort.edits.length, 5);
+  assert.deepEqual(Object.keys(sort.titles).sort(), ['en', 'zh']);
+  for (const lang of ['zh', 'en']) {
+    assert.ok(footerOk(live[lang]));
+    assert.throws(() => applyListSortEdits(live[lang], sort.edits), /anchor differs/, 'not twice');
+    assert.equal(listSortEdits(live[lang]), null);
+  }
+
+  // (A) FeedbackSheet (2706B)
+  for (const lang of ['zh', 'en']) {
+    const buf = live[lang];
+    const fs_ = fnIndex(buf, 'FeedbackSheet', 2706);
+    const g = {};
+    const vm = vmFor(buf, g);
+    const user = [{ id: 'u1', name: 'Work', agentIds: ['a'] }];
+    const agents = [
+      row('run', { isRunning: true, lastMessageAt: 50 }),
+      row('ask', { pendingAction: { kind: 'question', since: 10 }, isRunning: true }),
+      row('new', { hasUnread: true }),
+      row('old'),
+      row('thread', { unreadThreadCount: 2 }),
+      row('handoff', { awaitingUserResponse: { reason: 'box' } }),
+      row('typing', { isComposingMessage: true }),
+      row('none', { pendingAction: null, awaitingUserResponse: null, isRunning: false, hasUnread: false, unreadThreadCount: 0 }),
+    ];
+    for (const collapsed of [[], ['read', 'pending'], undefined, null, 'sorted']) {
+      assert.equal(vm.run(fs_, new Env(null, 4), { agents, sections: user, collapsedSectionIds: collapsed }, []), user);
+      assert.equal(g.sorted, false);
+    }
+    const sections = vm.run(fs_, new Env(null, 4), { agents, sections: user, collapsedSectionIds: ['x', 'sorted', 'read'] }, []);
+    assert.equal(g.sorted, true);
+    assert.deepEqual(sections, [
+      { id: 'pending', name: LIST_GROUP_TITLES[lang][0], agentIds: ['ask', 'handoff'] },
+      { id: 'running', name: LIST_GROUP_TITLES[lang][1], agentIds: ['run', 'typing'] },
+      { id: 'unread', name: LIST_GROUP_TITLES[lang][2], agentIds: ['new', 'thread'] },
+      { id: 'read', name: LIST_GROUP_TITLES[lang][3], agentIds: ['old', 'none'] },
+    ]);
+  }
+
+  // recencyOf (174B)
+  {
+    const buf = live.zh;
+    const rec = fnIndex(buf, 'recencyOf', 174);
+    const g = { sorted: true };
+    const vm = vmFor(buf, g);
+    const env = new Env(null, 2);
+    env.slots[1] = { isTeammateSharedBot: () => false };
+    const r = { id: 'a', lastMessageAt: 10, lastActivityAt: 20, createdAt: 1, localActivityAt: 30, updatedAt: 40 };
+    assert.equal(vm.run(rec, env, undefined, [r, 'activity']), 10);
+    g.sorted = false;
+    assert.equal(vm.run(rec, env, undefined, [r, 'activity']), 30);
+  }
+
+  // (B) / (C) SearchButton (267B) & FeedbackSheet (2706B)
+  const bellOpts = {
+    feedbackSheetSize: 2706,
+    searchButtonSize: 267,
+    moduleIds: { queries: 4542, session: 2873, agents: 3240 },
+  };
+  const off = renderBell(live.en, { collapsed: ['pending'], isSelected: true, ...bellOpts });
+  assert.deepEqual(off.hooks, ['lingui', 'collapsed', 'session']);
+  assert.equal(off.g.sorted, false);
+  const [bell] = off.out;
+  assert.equal(bell.props.accessibilityLabel, 'sort');
+  assert.equal(bell.props.icon.props.tone, 'primary');
+  assert.equal(off.vm.call(bell.props.onPress, undefined, [{ nativeEvent: {} }]), undefined);
+  assert.deepEqual(off.toggled, ['sorted']);
+  assert.equal(off.g.sorted, true);
+
+  const on = renderBell(live.en, { collapsed: ['sorted'], isSelected: false, ...bellOpts });
+  assert.equal(on.g.sorted, true);
+  assert.equal(on.out.props.accessibilityLabel, 'sorted');
+  assert.equal(on.out.props.icon.props.color, '#C27400');
+
+  // toggleSectionCollapsed (130B @ +45) + resolve (199B)
+  {
+    const buf = live.zh;
+    const h = parseHbc(buf);
+    const toggle = functionAt(buf, h, fnIndex(buf, 'toggleSectionCollapsed', 130));
+    assert.equal(hbc.subarray(toggle.offset + 45, toggle.offset + 48).toString('hex'), 'b00702');
+    assert.equal(buf.subarray(toggle.offset + 45, toggle.offset + 48).toString('hex'), 'ae077e');
+    assert.equal(stringAt(buf, h, buf.readUInt16LE(toggle.offset + 56)), 'currentCollapsedSections');
+    const resolveFn = functionAt(buf, h, fnIndex(buf, 'resolve', 199));
+    const p = buf.subarray(resolveFn.offset + 18, resolveFn.offset + 48);
+    assert.equal(p[0], 132);
+    assert.equal(p.readUInt16LE(3), fnIndex(buf, 'FeedbackSheet', 2706));
+    assert.deepEqual([...p.subarray(5, 9)], [108, 4, 4, 3]);
+    assert.equal(stringAt(buf, h, p.readUInt16LE(13)), 'collapsedSectionIds');
+  }
+
+  // Property cache bounds
+  for (const lang of ['zh', 'en']) {
+    const buf = live[lang];
+    const h = parseHbc(buf);
+    for (const [name, size] of [['recencyOf', 174], ['FeedbackSheet', 2706], ['SearchButton', 267]]) {
+      const f = functionAt(buf, h, fnIndex(buf, name, size));
+      let pc = 0, reads = 0, writes = 0;
+      while (pc < f.size) {
+        const op = buf[f.offset + pc];
+        const len = BODY_OP_SIZES[op];
+        assert.ok(len, `1.27 ${lang} ${name} +${pc}: opcode ${op} not expected in a rewritten body`);
+        const idx = buf[f.offset + pc + 3];
+        if (READ_CACHE_OPS.has(op)) {
+          reads++;
+          assert.ok(idx < f.readCache, `1.27 ${lang} ${name} +${pc}: read cache index ${idx} >= ${f.readCache}`);
+        }
+        if (WRITE_CACHE_OPS.has(op)) {
+          writes++;
+          assert.ok(idx < f.writeCache, `1.27 ${lang} ${name} +${pc}: write cache index ${idx} >= ${f.writeCache}`);
+        }
+        pc += len;
+      }
+      assert.equal(pc, f.size, `1.27 ${lang} ${name}: decoded exactly to the end`);
+      if (name === 'FeedbackSheet') assert.ok(reads > 20 && writes === 3 && f.writeCache >= 1);
+      if (name === 'recencyOf') assert.ok(reads >= 9 && f.readCache >= 9);
     }
   }
 });
