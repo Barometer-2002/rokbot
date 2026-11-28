@@ -1,6 +1,7 @@
 package dev.rokbot.nativeapp;
 
 import android.content.Context;
+import android.util.Log;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -17,7 +18,7 @@ public final class R8OkHttpInterceptor126 implements Tl.w {
     private static final long MAX_SPEECH_REQ_BYTES = 64L * 1024L;
     private static final long MAX_AVATAR_REQ_BYTES = 128L * 1024L;
     private static final int MAX_VOICE_REQ_BYTES = 16384;
-    private static final long MAX_APP_INTENT_BYTES = 1024L * 1024L;
+    private static final long MAX_APP_INTENT_BYTES = 4L * 1024L * 1024L;
     private static final long MAX_SHARING_BYTES = 8192L;
 
     private final Context mContext;
@@ -198,10 +199,21 @@ public final class R8OkHttpInterceptor126 implements Tl.w {
                 try {
                     resp = chain.a(newReq.b());
                 } catch (IOException e) {
+                    if (isAvatarImage) {
+                        Log.w("RokBotAvatar", "RunGenerateImage failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+                    }
                     if (Storage.isTailcatEnabled(mContext)) {
                         TailcatManager.get().onRequestFailure(mContext);
                     }
                     throw e;
+                }
+                if (isAvatarImage) {
+                    int status = resp.f();
+                    String avatarFailure = resp.B("x-rokbot-avatar-failure");
+                    if (status < 200 || status >= 300 || (avatarFailure != null && !avatarFailure.isEmpty())) {
+                        Log.w("RokBotAvatar", "RunGenerateImage status=" + status
+                                + (avatarFailure != null && !avatarFailure.isEmpty() ? " failure=" + avatarFailure : ""));
+                    }
                 }
                 if (isVoiceMint && resp.j0() && resp.l() != null) {
                     byte[] respBytes;

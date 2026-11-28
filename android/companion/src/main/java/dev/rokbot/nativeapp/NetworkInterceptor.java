@@ -1,6 +1,7 @@
 package dev.rokbot.nativeapp;
 
 import android.content.Context;
+import android.util.Log;
 import okhttp3.HttpUrl;
 import okhttp3.Interceptor;
 import okhttp3.MediaType;
@@ -22,7 +23,7 @@ public class NetworkInterceptor implements Interceptor {
     private static final long MAX_SPEECH_REQ_BYTES = 64L * 1024L;
     private static final long MAX_AVATAR_REQ_BYTES = 128L * 1024L;
     private static final int MAX_VOICE_REQ_BYTES = 16384;
-    private static final long MAX_APP_INTENT_BYTES = 1024L * 1024L;
+    private static final long MAX_APP_INTENT_BYTES = 4L * 1024L * 1024L;
     private static final long MAX_SHARING_BYTES = 8192L;
 
     private final Context mContext;
@@ -251,10 +252,20 @@ public class NetworkInterceptor implements Interceptor {
                     try {
                         response = chain.proceed(newReq.build());
                     } catch (IOException e) {
+                        if (isAvatarImage) {
+                            Log.w("RokBotAvatar", "RunGenerateImage failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+                        }
                         if (Storage.isTailcatEnabled(mContext)) {
                             TailcatManager.get().onRequestFailure(mContext);
                         }
                         throw e;
+                    }
+                    if (isAvatarImage) {
+                        String avatarFailure = response.header("x-rokbot-avatar-failure");
+                        if (!response.isSuccessful() || (avatarFailure != null && !avatarFailure.isEmpty())) {
+                            Log.w("RokBotAvatar", "RunGenerateImage status=" + response.code()
+                                    + (avatarFailure != null && !avatarFailure.isEmpty() ? " failure=" + avatarFailure : ""));
+                        }
                     }
                     if (isVoiceMint && response.isSuccessful() && response.body() != null) {
                         byte[] respBytes;

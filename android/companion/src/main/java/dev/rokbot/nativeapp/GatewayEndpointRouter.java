@@ -290,7 +290,8 @@ public final class GatewayEndpointRouter {
         String method = path.substring(prefix.length());
         if ("ListGrokBotAgents".equals(method)
                 || "SendGrokBotUserMessage".equals(method)
-                || "GetGrokBotSendStatus".equals(method)) {
+                || "GetGrokBotSendStatus".equals(method)
+                || "UpdateGrokBotAgent".equals(method)) {
             return method;
         }
         return null;

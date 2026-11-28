@@ -62,15 +62,18 @@ export class AvatarImage {
     this.log = log;
   }
 
-  /** -> { reply, failure? }; `reply` is the RunGenerateImageResponse JSON. Never throws. */
+  /** -> { reply, failure?, failureDetail? }; `reply` is the RunGenerateImageResponse JSON. Never throws. */
   async generate(input, { language: accept, signal } = {}) {
     const text = messages[language(accept)];
-    const fail = (failure, message) => ({ failure, reply: { error: { error: message } } });
+    const fail = (failure, message, failureDetail = '') =>
+      ({ failure, ...(failureDetail ? { failureDetail } : {}), reply: { error: { error: message } } });
     // `description`: the official RunGenerateImage field, already the full prompt (mobile clients).
     // `subject`: the bare description (desktop / Web), wrapped here.
     const prompt = typeof input?.description === 'string' ? input.description.trim()
       : typeof input?.subject === 'string' && input.subject.trim() ? avatarPrompt(input.subject) : '';
-    if (!prompt || prompt.length > MAX_PROMPT) return fail('invalid', text.invalid());
+    if (!prompt || prompt.length > MAX_PROMPT) {
+      return fail('invalid', text.invalid(), !prompt ? 'empty prompt' : 'prompt too long');
+    }
     if (!(await this.media.available('image').catch(() => false))) return fail('not-configured', text['not-configured']());
     const aspectRatio = typeof input.aspectRatio === 'string' && /^\d{1,2}:\d{1,2}$/.test(input.aspectRatio) ? input.aspectRatio : '';
     const timeout = AbortSignal.timeout(this.timeoutMs);
@@ -82,36 +85,56 @@ export class AvatarImage {
         result = await run(Boolean(aspectRatio));
       } catch (error) {
         // Rejected by the local schema check before anything is submitted, so retrying is free.
-        if (!aspectRatio || error?.status !== 400 || !/aspect_ratio/.test(error.message)) throw error;
+        if (!aspectRatio || error?.status !== 400 || !/aspect_ratio|configured size/.test(error.message)) throw error;
         result = await run(false);
       }
       const output = result?.outputs?.[0];
-      if (!output?.bytes?.length || !/^image\//.test(output.mimeType ?? '')) return fail('provider', text.provider('no image returned'));
+      if (!output?.bytes?.length || !/^image\//.test(output.mimeType ?? '')) {
+        return fail('provider', text.provider('no image returned'), 'no image returned');
+      }
       return { reply: { success: { imageData: Buffer.from(output.bytes).toString('base64'), mimeType: output.mimeType } } };
     } catch (error) {
-      if (timeout.aborted) return fail('timeout', text.timeout(Math.round(this.timeoutMs / 1000)));
-      if (combined.aborted) return fail('cancelled', text.provider('cancelled'));
-      if (error?.status === 429) return fail('busy', text.busy());
+      if (timeout.aborted) {
+        const seconds = Math.round(this.timeoutMs / 1000);
+        return fail('timeout', text.timeout(seconds), `${seconds}s`);
+      }
+      if (combined.aborted) return fail('cancelled', text.provider('cancelled'), 'client closed');
+      if (error?.status === 429) return fail('busy', text.busy(), 'rate limited');
       if (error?.status === 503 && /No enabled image model/.test(error.message)) return fail('not-configured', text['not-configured']());
-      return fail('provider', text.provider(detail(error)));
+      const errorDetail = detail(error);
+      return fail('provider', text.provider(errorDetail), errorDetail);
     }
   }
 
   /** POST RunGenerateImage JSON; always replies in the RPC JSON shape (HTTP 200 for generation failures). */
   async route(request, response) {
     check(request.method === 'POST', 405, 'Method not allowed');
-    const body = await jsonBody(request, 128 * 1024);
+    const started = Date.now();
+    const sendReply = (reply, failure) => {
+      if (response.destroyed) return;
+      const payload = Buffer.from(JSON.stringify(reply));
+      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-length': payload.length,
+        'cache-control': 'no-store', ...(failure ? { 'x-rokbot-avatar-failure': failure } : {}) });
+      return response.end(payload);
+    };
+    let body;
+    try {
+      body = await jsonBody(request, 128 * 1024);
+    } catch (error) {
+      const failure = 'invalid';
+      this.log.warn?.(`[avatar] generation failed (${failure}: ${detail(error)}) after ${Date.now() - started} ms`);
+      return sendReply({ error: { error: messages[language(request.headers['accept-language'])].invalid() } }, failure);
+    }
     const abort = new AbortController();
     response.on('close', () => { if (!response.writableFinished) abort.abort(); });
-    const started = Date.now();
-    const { reply, failure } = await this.generate(body, { language: request.headers['accept-language'], signal: abort.signal });
+    const { reply, failure, failureDetail } = await this.generate(body,
+      { language: request.headers['accept-language'], signal: abort.signal });
     // Requests used to fall through to a silent 404; leave a trace without the prompt.
-    if (failure) this.log.warn?.(`[avatar] generation failed (${failure}) after ${Date.now() - started} ms`);
-    else this.log.info?.(`[avatar] generated in ${Date.now() - started} ms`);
-    if (response.destroyed) return;
-    const payload = Buffer.from(JSON.stringify(reply));
-    response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-length': payload.length,
-      'cache-control': 'no-store', ...(failure ? { 'x-rokbot-avatar-failure': failure } : {}) });
-    return response.end(payload);
+    if (failure) {
+      this.log.warn?.(`[avatar] generation failed (${failure}${failureDetail ? `: ${failureDetail}` : ''}) after ${Date.now() - started} ms`);
+    } else {
+      this.log.info?.(`[avatar] generated in ${Date.now() - started} ms`);
+    }
+    return sendReply(reply, failure);
   }
 }

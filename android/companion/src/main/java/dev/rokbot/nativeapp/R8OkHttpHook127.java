@@ -120,11 +120,15 @@ public final class R8OkHttpHook127 {
                 } else {
                     builder = new Xl.B.a()
                             .f(15000L, TimeUnit.MILLISECONDS)
-                            .Q(60000L, TimeUnit.MILLISECONDS)
-                            .R(60000L, TimeUnit.MILLISECONDS)
                             .g(new L9.k());
                 }
-                Xl.B hooked = builder.a(sInterceptor).c();
+                // Official L9.f.c() sets read/write timeouts to 0 (infinite); JS BackendDeadlines
+                // enforces per-RPC deadlines via AbortController (e.g. RunGenerateImage = 180s).
+                Xl.B hooked = builder
+                        .Q(0L, TimeUnit.MILLISECONDS)
+                        .R(0L, TimeUnit.MILLISECONDS)
+                        .a(sInterceptor)
+                        .c();
                 installExecutorGuard(hooked);
                 bField.set(null, hooked);
                 sHookedClient = hooked;
