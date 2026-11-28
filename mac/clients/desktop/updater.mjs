@@ -8,6 +8,7 @@ import {
   readAsarHeaderInfo,
   sha256File,
 } from '../shared/delta.mjs';
+import { MAC_INSTALL_ERROR_FILENAME } from './mac-install.mjs';
 
 export const DESKTOP_UPDATE_SCHEMA = 'rokbot-desktop-update/v1';
 const SUPPORTED_DESKTOP_UPDATE_SCHEMAS = new Set([DESKTOP_UPDATE_SCHEMA, 'grokbot-desktop-update/v1']);
@@ -579,18 +580,67 @@ export function createDesktopUpdater({
     } catch {}
   };
 
+  const installErrorPath = () =>
+    profileDir ? path.join(profileDir, 'updates', MAC_INSTALL_ERROR_FILENAME) : null;
+
+  const consumeInstallError = () => {
+    const errPath = installErrorPath();
+    if (!errPath) return null;
+    try {
+      const raw = readFileSync(errPath, 'utf8');
+      try { rmSync(errPath, { force: true }); } catch {}
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && typeof parsed.message === 'string' && parsed.message.trim()) {
+        return {
+          version: typeof parsed.version === 'string' ? parsed.version : '',
+          code: typeof parsed.code === 'string' && parsed.code.trim() ? parsed.code.trim() : 'install_failed',
+          message: parsed.message.trim(),
+          at: Number.isFinite(parsed.at) && parsed.at > 0 ? parsed.at : Date.now(),
+        };
+      }
+    } catch {
+      try { rmSync(errPath, { force: true }); } catch {}
+    }
+    return null;
+  };
+
   const restorePendingForTrack = targetTrack => {
     if (!enabled) return false;
+    const installError = consumeInstallError();
     const metaPath = pendingMetaPath(targetTrack);
     if (!metaPath) return false;
     let saved;
     try {
       saved = JSON.parse(readFileSync(metaPath, 'utf8'));
     } catch {
+      if (installError) {
+        state = {
+          type: 'idle',
+          lastCheck: {
+            at: installError.at,
+            result: 'error',
+            failure: { kind: installError.code },
+            errorMessage: installError.message,
+            message: installError.message,
+          },
+        };
+      }
       return false;
     }
     if (!saved || typeof saved.version !== 'string') {
       clearPendingPersistence(targetTrack);
+      if (installError) {
+        state = {
+          type: 'idle',
+          lastCheck: {
+            at: installError.at,
+            result: 'error',
+            failure: { kind: installError.code },
+            errorMessage: installError.message,
+            message: installError.message,
+          },
+        };
+      }
       return false;
     }
     // The installer was started for this update but we are still on an older version: the
@@ -599,6 +649,18 @@ export function createDesktopUpdater({
     const installFailed = saved.installAttempt && compareVersions(saved.version, appVersion) > 0;
     if (installFailed) {
       console.warn('[updater] update', saved.version, 'was handed to the installer but', appVersion, 'is still running; discarding the staged update');
+      const errMsg = installError?.message
+        || `更新至 ${saved.version} 安装失败，当前仍为 ${appVersion}，请检查应用安装目录权限或重新下载安装。`;
+      state = {
+        type: 'idle',
+        lastCheck: {
+          at: installError?.at || Date.now(),
+          result: 'error',
+          failure: { kind: installError?.code || 'install_failed' },
+          errorMessage: errMsg,
+          message: errMsg,
+        },
+      };
     }
     if (installFailed || compareVersions(saved.version, appVersion) <= 0) {
       // Upgraded or superseded: drop stale pending metadata and staged files.
@@ -670,6 +732,17 @@ export function createDesktopUpdater({
       await install();
     } catch (error) {
       if (meta) savePendingPersistence(track, meta);
+      const errMsg = error?.message || '更新安装失败';
+      emit({
+        type: 'idle',
+        lastCheck: {
+          at: Date.now(),
+          result: 'error',
+          failure: { kind: error?.kind ?? 'install_failed' },
+          errorMessage: errMsg,
+          message: errMsg,
+        },
+      });
       throw error;
     }
   };
@@ -1004,10 +1077,12 @@ export function createDesktopUpdater({
       stagedVersion = null;
       stagedMeta = null;
       savePrefs();
-      if (enabled && restorePendingForTrack(next)) {
+      if (enabled) {
+        state = { type: 'idle' };
+        restorePendingForTrack(next);
         return emit(state);
       }
-      return enabled ? emit({ type: 'idle' }) : status();
+      return status();
     },
     setAutoUpdateWhenIdle({ enabled: val } = {}) {
       autoUpdateWhenIdle = Boolean(val);
