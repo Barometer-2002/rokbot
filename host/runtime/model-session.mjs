@@ -285,6 +285,7 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
   let servedModel;
   let selectedContext = { contextWindowTokens, summaryThresholdTokens };
   let earlyCompaction;
+  let lastContextObservation;
 
   class Executor {
     constructor(initialMessages, trackModel) {
@@ -370,7 +371,7 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
           let candidates = ordered;
           const initialCache = readCacheOnce(contextCachePath);
           let requestContext = resolveCandidateContext(primary, observedCeilings, initialCache, { maxTokens: options.maxTokens });
-          if (trackModel) { selectedContext = requestContext; earlyCompaction = undefined; }
+          if (trackModel) { selectedContext = requestContext; earlyCompaction = undefined; lastContextObservation = undefined; }
           const requestMessages = await optimizeMessageImages(messages, { ...imageContext, signal: controller.signal });
           let turn;
           let activeIterator;
@@ -498,6 +499,23 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
               threshold: compaction.earlyCompactionContextTokenThreshold,
               inputTokens: values.extendedUsage.inputTokens,
             };
+            const explicitSummaryThresholdTokens =
+              Number.isSafeInteger(servedCandidate.summaryThresholdTokens) && servedCandidate.summaryThresholdTokens > 0
+                ? servedCandidate.summaryThresholdTokens
+                : 0;
+            lastContextObservation = {
+              inputTokens: values.extendedUsage.inputTokens,
+              cacheReadTokens: values.extendedUsage.cacheReadTokens,
+              outputTokens: values.extendedUsage.outputTokens,
+              contextWindowTokens: requestContext.contextWindowTokens,
+              summaryThresholdTokens: requestContext.summaryThresholdTokens,
+              explicitSummaryThresholdTokens,
+              apiFormat: servedCandidate.apiFormat,
+              model: servedCandidate.model,
+              reportedModel: typeof turn.model === 'string' ? turn.model : undefined,
+              maxTokens: Number.isSafeInteger(options.maxTokens) && options.maxTokens > 0 ? options.maxTokens : undefined,
+              observedAt: Date.now(),
+            };
           }
           slots.response.resolve({ id: responseId, timestamp, modelId: turn.model,
             messages: [{ id: responseId, role: 'assistant', content: turn.content }], ...compaction });
@@ -558,6 +576,7 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
     getResolvedModelId: () => resolvedModelId,
     getServedModel: () => servedModel && { ...servedModel },
     getEarlyCompaction: () => earlyCompaction && { ...earlyCompaction },
+    getContextObservation: () => lastContextObservation && { ...lastContextObservation },
     getLocalContextPolicy: () => ({ ...selectedContext }),
     getExecutor: state => new Executor(state, true),
     getExecutorWithoutResolvedModelTracking: state => new Executor(state, false),
