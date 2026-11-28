@@ -1,10 +1,11 @@
 // Sign-in page of the web client (/web/login). A browser signs in with a pairing code from the
-// admin page and receives an HttpOnly cookie; the interface itself is served only after that.
-// "Open in this browser" on the admin page passes a one-time ticket in the fragment instead.
+// admin page or the administrator password and receives an HttpOnly cookie; the interface itself is
+// served only after that. "Open in this browser" on the admin page passes a one-time ticket instead.
 import { t, localize } from './i18n.js';
 import { $ } from './ui.js';
 import { createFace, lookAt, resetLook, blink } from './face.js';
 import { persistentClientDeviceId } from './ids.js';
+import { buildWebPairCredential } from './web-login-input.js';
 
 localize(document.body);
 const form = $('#web-form'), code = $('#web-code'), message = $('#web-message'), status = $('#web-status');
@@ -44,23 +45,21 @@ function deviceName() {
   return `${t('网页版')} · ${[system, browser].filter(Boolean).join(' ') || t('浏览器')}`.slice(0, 80);
 }
 
-// Chinese input methods often type full-width characters; codes use letters and digits only.
 let composing = false;
-const tidy = () => { code.value = code.value.normalize('NFKC').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6); };
 code.addEventListener('compositionstart', () => { composing = true; });
-code.addEventListener('compositionend', () => { composing = false; tidy(); });
-code.addEventListener('input', event => { if (!composing && !event.isComposing) tidy(); if (!message.hidden) say(''); });
+code.addEventListener('compositionend', () => { composing = false; });
+code.addEventListener('input', () => { if (!message.hidden) say(''); });
 
 form.addEventListener('submit', async event => {
   event.preventDefault();
   if (composing) return;
-  tidy();
-  if (code.value.length !== 6) { say(t('请输入 6 位配对码。')); code.focus(); return; }
+  const credential = buildWebPairCredential(code.value);
+  if (!credential) { say(t('请输入 6 位配对码或管理员密码。')); code.focus(); return; }
   $('.auth-talk').classList.add('pending');
   $('#web-submit').disabled = true;
   try {
     await call('/web/api/pair', {
-      pairingKey: code.value,
+      ...credential,
       deviceName: deviceName(),
       clientDeviceId: persistentClientDeviceId('web'),
     });
@@ -103,7 +102,7 @@ async function start() {
     $('#web-paired').hidden = false;
   } else {
     form.hidden = false;
-    if (new URLSearchParams(location.search).has('expired')) say(t('登录已失效，请输入新的配对码。'));
+    if (new URLSearchParams(location.search).has('expired')) say(t('登录已失效，请重新输入配对码或管理员密码。'));
     code.focus();
   }
 }

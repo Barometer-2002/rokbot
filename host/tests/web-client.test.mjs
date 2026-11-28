@@ -9,6 +9,9 @@ import test from 'node:test';
 import { crc32, deflateRawSync } from 'node:zlib';
 import { Auth } from '../server/auth.mjs';
 import { BUNDLE_SCHEMA, WebClient, adminDisabled, builtinBundlePath, bundlePath, readBundleZip, verifyBundle, webManifest } from '../server/web-client.mjs';
+import { createWebRoutes, loginAssets } from '../server/web-routes.mjs';
+import { HttpError, RateLimit, sendJson } from '../server/security.mjs';
+import { buildWebPairCredential } from '../server/public/web-login-input.js';
 
 const REQUIRED = ['renderer/index.html', 'client/boot-data.js', 'client/compat.js', 'client/bridge.js', 'client/native.js',
   'client/web-shell.js', 'client/official-preload.js', 'client/vnc-bridge.js', 'client/vnc-preload.js', 'client/icon.png'];
@@ -370,6 +373,7 @@ test('Host routes: sign-in, cookie API, sign-out, VNC bridge and admin upload', 
   for (const asset of (await login.text()).matchAll(/(?:href|src)="(\/[\w.-]+)"/g))
     assert.equal((await web(asset[1])).status, 200, asset[1]);
   assert.equal((await web('/i18n.js')).status, 200, 'imported by the sign-in script');
+  assert.equal((await web('/web-login-input.js')).status, 200, 'imported by the sign-in script');
 
   const { pairingKey } = await host.auth.createPairing();
   const pair = body => web('/web/api/pair', { method: 'POST', headers: json, body: JSON.stringify(body) });
@@ -464,4 +468,178 @@ test('an invalid upload is refused before anything is written', async t => {
   await assert.rejects(web.install(bundle(bundleFiles(), { version: 'x' })), /版本无效/);
   assert.equal(existsSync(join(dir, 'web-client')), false);
   assert.equal(web.status().installed, false);
+});
+
+async function startWebPairRouteFixture(t) {
+  const { dir, auth, web } = await fixture(t);
+  await web.install(bundle());
+  const limiter = new RateLimit();
+  const publicDir = join(import.meta.dirname, '../server/public');
+  let origin = '';
+  const webRoute = createWebRoutes({
+    webClient: web,
+    auth,
+    federation: { role: () => 'primary' },
+    tickets: { validate: () => null },
+    limiter,
+    revokeDevice: id => auth.revoke(id),
+    cleanupPairedResult: null,
+    sendPage: (_response, _name) => {},
+    publicDir,
+  });
+  const server = http.createServer(async (request, response) => {
+    try {
+      const url = new URL(request.url, origin);
+      const handled = await webRoute(request, response, url.pathname, url, origin, 'http://127.0.0.1:8000');
+      if (!handled) sendJson(response, 404, { error: 'not found' });
+    } catch (error) {
+      if (error instanceof HttpError) return sendJson(response, error.status, { error: error.message });
+      sendJson(response, 500, { error: error.message });
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  origin = `http://127.0.0.1:${server.address().port}`;
+  const postPair = (body, { cookie, headers } = {}) => fetch(`${origin}/web/api/pair`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-rokbot-web': '1',
+      origin,
+      ...(cookie ? { cookie } : {}),
+      ...headers,
+    },
+    body: JSON.stringify(body),
+  });
+  return { dir, auth, web, origin, postPair };
+}
+
+test('POST /web/api/pair supports admin password, pairingKey, re-login revocation, and server conflict errors', async t => {
+  const { auth, web, postPair } = await startWebPairRouteFixture(t);
+
+  // Uninitialized Host returns 409 when pairing with password.
+  const uninitRes = await postPair({ password: 'demo-admin-password', deviceName: 'Web client · Chrome' });
+  assert.equal(uninitRes.status, 409);
+  assert.equal((await uninitRes.json()).error, '请先设置管理员');
+
+  await auth.setup(auth.setupKey, 'demo-admin-password');
+
+  // Wrong admin password returns 401 and sets no session cookie.
+  const wrongPassRes = await postPair({ password: 'wrong-admin-password', deviceName: 'Web client · Chrome' });
+  assert.equal(wrongPassRes.status, 401);
+  assert.equal((await wrongPassRes.json()).error, '管理员密码不正确');
+  assert.equal(wrongPassRes.headers.get('set-cookie'), null);
+
+  // Valid admin password succeeds with 201 and issues a web device cookie (pairedWith=password).
+  const okPassRes = await postPair({
+    password: 'demo-admin-password',
+    deviceName: 'Web client · Chrome',
+    clientDeviceId: 'web-browser-1',
+  });
+  assert.equal(okPassRes.status, 201);
+  const passCookieHeader = okPassRes.headers.get('set-cookie');
+  assert.match(passCookieHeader, /^rokbot_web=[A-Za-z0-9_-]+; Path=\/; HttpOnly; SameSite=Strict; Max-Age=\d+$/);
+  const passCookie = passCookieHeader.split(';')[0];
+  const passBody = await okPassRes.json();
+  assert.equal(passBody.ok, true);
+  const passDevice = auth.device(passBody.deviceId);
+  assert.equal(passDevice.platform, 'web');
+  assert.equal(passDevice.pairedWith, 'password');
+  assert.equal(passDevice.clientDeviceId, 'web-browser-1');
+  assert.equal(web.browserDevice({ headers: { cookie: passCookie } }).device.id, passBody.deviceId);
+
+  // Signing in again with a different clientDeviceId while carrying the previous cookie revokes the old device.
+  const reLoginRes = await postPair({
+    password: 'demo-admin-password',
+    deviceName: 'Web client · Chrome 2',
+    clientDeviceId: 'web-browser-2',
+  }, { cookie: passCookie });
+  assert.equal(reLoginRes.status, 201);
+  const reLoginBody = await reLoginRes.json();
+  assert.notEqual(reLoginBody.deviceId, passBody.deviceId);
+  assert.equal(auth.device(passBody.deviceId), undefined);
+  assert.equal(auth.device(reLoginBody.deviceId).pairedWith, 'password');
+
+  // Existing pairingKey flow continues to work alongside password login and remains one-time.
+  const { pairingKey } = await auth.createPairing();
+  const keyRes = await postPair({ pairingKey, deviceName: 'Web client · Safari' });
+  assert.equal(keyRes.status, 201);
+  const keyCookieHeader = keyRes.headers.get('set-cookie');
+  assert.match(keyCookieHeader, /^rokbot_web=[A-Za-z0-9_-]+; Path=\/; HttpOnly; SameSite=Strict; Max-Age=\d+$/);
+  const keyBody = await keyRes.json();
+  assert.equal(auth.device(keyBody.deviceId).platform, 'web');
+  assert.equal(auth.device(keyBody.deviceId).pairedWith, 'pairing-key');
+
+  const reusedKeyRes = await postPair({ pairingKey, deviceName: 'Web client · Safari' });
+  assert.equal(reusedKeyRes.status, 401);
+  assert.equal((await reusedKeyRes.json()).error, '配对码无效、已使用或已过期');
+});
+
+test('POST /web/api/pair rejects both-provided, empty-input, and brute-force requests per server rules', async t => {
+  const { auth, postPair } = await startWebPairRouteFixture(t);
+  await auth.setup(auth.setupKey, 'demo-admin-password');
+  const { pairingKey } = await auth.createPairing();
+
+  // Both pairingKey and password provided -> exact server 400 error (not swallowed).
+  const bothRes = await postPair({
+    pairingKey,
+    password: 'demo-admin-password',
+    deviceName: 'Web client · Chrome',
+  });
+  assert.equal(bothRes.status, 400);
+  assert.equal((await bothRes.json()).error, '请只提供配对码或管理员密码之一');
+
+  // Neither provided -> 400.
+  const neitherRes = await postPair({ deviceName: 'Web client · Chrome' });
+  assert.equal(neitherRes.status, 400);
+  assert.equal((await neitherRes.json()).error, '请提供配对码或管理员密码');
+
+  // Empty password string -> 400.
+  const emptyPassRes = await postPair({ password: '', deviceName: 'Web client · Chrome' });
+  assert.equal(emptyPassRes.status, 400);
+  assert.equal((await emptyPassRes.json()).error, '请输入管理员密码');
+
+  // Remaining 3 attempts in the 6-per-minute IP window return 401, then the 7th hits 429.
+  for (let i = 0; i < 3; i++) {
+    const res = await postPair({ password: `wrong-pass-${i}`, deviceName: 'Web client · Chrome' });
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).error, '管理员密码不正确');
+  }
+  const limitedRes = await postPair({ password: 'demo-admin-password', deviceName: 'Web client · Chrome' });
+  assert.equal(limitedRes.status, 429);
+  assert.equal((await limitedRes.json()).error, '尝试次数过多，请稍后重试');
+});
+
+test('web-login input classifier, HTML copy, and loginAssets cover pairing codes and admin passwords', async () => {
+  // Pairing-code inputs (6 alphanumeric chars, optional spaces/3-3 hyphen, full-width, case-insensitive).
+  assert.deepEqual(buildWebPairCredential('ABC234'), { pairingKey: 'ABC234' });
+  assert.deepEqual(buildWebPairCredential('abc234'), { pairingKey: 'ABC234' });
+  assert.deepEqual(buildWebPairCredential('  abc 234  '), { pairingKey: 'ABC234' });
+  assert.deepEqual(buildWebPairCredential('ＡＢＣ２３４'), { pairingKey: 'ABC234' });
+  assert.deepEqual(buildWebPairCredential('abc-234'), { pairingKey: 'ABC234' });
+  assert.deepEqual(buildWebPairCredential('ZZZZ99'), { pairingKey: 'ZZZZ99' });
+
+  // Password inputs keep exact characters and case, and never set pairingKey.
+  assert.deepEqual(buildWebPairCredential('Pass123456'), { password: 'Pass123456' });
+  assert.deepEqual(buildWebPairCredential('ab-cd-ef'), { password: 'ab-cd-ef' });
+  assert.deepEqual(buildWebPairCredential('correct horse battery staple'), { password: 'correct horse battery staple' });
+  assert.deepEqual(buildWebPairCredential('  Pass123456  '), { password: '  Pass123456  ' });
+
+  // Empty / whitespace-only input returns null.
+  assert.equal(buildWebPairCredential(''), null);
+  assert.equal(buildWebPairCredential('   \t\n '), null);
+
+  // web-login.html copy and input attributes match requirements.
+  const publicDir = join(import.meta.dirname, '../server/public');
+  const html = await readFile(join(publicDir, 'web-login.html'), 'utf8');
+  assert.match(html, /可以输入 6 位配对码，或直接输入管理员密码/);
+  assert.match(html, /id="web-code"[^>]*type="password"/);
+  assert.match(html, /id="web-code"[^>]*maxlength="128"/);
+  assert.match(html, /id="web-code"[^>]*placeholder="配对码或管理员密码"/);
+  assert.doesNotMatch(html, /placeholder="6 位配对码"/);
+
+  // loginAssets discovers web-login-input.js via web-login.js single-quoted import.
+  const assets = loginAssets(publicDir);
+  assert.equal(assets.has('web-login.js'), true);
+  assert.equal(assets.has('web-login-input.js'), true);
 });

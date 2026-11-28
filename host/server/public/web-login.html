@@ -24,12 +24,12 @@
       </header>
       <main class="auth-talk web-talk">
         <h1 id="web-title">登录网页版</h1>
-        <p id="web-lead" class="web-lead">在 Host 管理页「设备与通知」创建 6 位配对码，输入后即可在这个浏览器里使用你的 Bot。</p>
+        <p id="web-lead" class="web-lead">可以输入 6 位配对码，或直接输入管理员密码，登录后即可在这个浏览器里使用你的 Bot。</p>
         <form id="web-form" class="web-form" hidden>
           <p id="web-message" class="auth-bubble" role="alert" hidden></p>
           <div class="composer">
-            <label class="sr-only" for="web-code">配对码</label>
-            <input id="web-code" name="code" inputmode="text" autocapitalize="characters" autocomplete="one-time-code" autocorrect="off" spellcheck="false" maxlength="12" required placeholder="6 位配对码" />
+            <label class="sr-only" for="web-code">配对码或管理员密码</label>
+            <input id="web-code" type="password" name="code" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="128" required placeholder="配对码或管理员密码" />
             <button id="web-submit" class="send-btn icon-btn" type="submit" aria-label="登录"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
           </div>
         </form>

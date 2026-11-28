@@ -81,9 +81,12 @@ export function createWebRoutes({
       check(webClient.available, 404, '网页版未启用');
       limiter.check(`pair:${request.socket.remoteAddress}`, 6);
       limiter.check('pair:global', 60);
-      const { pairingKey, deviceName, clientDeviceId } = await jsonBody(request);
+      const { pairingKey, password, deviceName, clientDeviceId } = await jsonBody(request);
+      const pairInput = { deviceName, clientDeviceId };
+      if (pairingKey !== undefined && pairingKey !== null) pairInput.pairingKey = pairingKey;
+      if (password !== undefined && password !== null) pairInput.password = password;
       const previous = webClient.browserDevice(request);
-      const result = await auth.pair({ pairingKey, deviceName, clientDeviceId }, { web: true });
+      const result = await auth.pair(pairInput, { web: true });
       // Signing in again replaces this browser's earlier device instead of leaving it behind.
       if (previous && previous.device.id !== result.deviceId) await revokeDevice(previous.device.id);
       if (cleanupPairedResult) await cleanupPairedResult(result);
