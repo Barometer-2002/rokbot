@@ -111,7 +111,13 @@ async function runAdmitted({ descriptor, argumentsText, turnId, signal, isDeferr
   if (active.has(activeKey)) return await active.get(activeKey);
   const deliverUnknown = async reason => {
     const result = unknownMessage(descriptor, reason);
-    await onReplay?.(undefined, result, undefined);
+    try { await onReplay?.(undefined, result, undefined); }
+    catch (error) {
+      // The UNKNOWN result is what the model has to see. If announcing it to the client fails as well (for example
+      // on a malformed error tool call), that must not replace it with an internal error; an abort still wins.
+      if (signal?.aborted || error?.name === 'AbortError') throw error;
+      console.error('[tool-journal] could not announce the unknown outcome of ' + descriptor.toolName + ' ' + descriptor.toolCallId + ': ' + (error?.stack ?? error));
+    }
     return result;
   };
   const operation = (async () => {
@@ -162,6 +168,9 @@ async function runAdmitted({ descriptor, argumentsText, turnId, signal, isDeferr
     catch (error) {
       if (isDeferred?.(error)) {
         await writeAtomic(directory, 'deferred', Buffer.from('Awaiting an explicit interaction continuation.\n'));
+      } else if (!signal?.aborted && error?.name !== 'AbortError') {
+        // Without this line the only trace of why the call never completed is a later UNKNOWN replay of the same ID.
+        console.error('[tool-journal] ' + descriptor.toolName + ' ' + descriptor.toolCallId + ' failed and keeps an unresolved intent: ' + (error?.stack ?? error));
       }
       // Every other failure conservatively retains an unresolved intent, including timeout and cancellation.
       throw error;
