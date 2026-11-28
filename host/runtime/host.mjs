@@ -94,6 +94,9 @@ async function stop(signal) {
   } catch (error) {
     console.warn('[local-host] could not record in-flight work:', error?.message ?? error);
   }
+  try {
+    host.transcript?.rokbotAutoCompaction?.dispose?.();
+  } catch {}
   await gateway?.close();
   await host.dispose();
   await executionTransport.close();
@@ -124,6 +127,9 @@ try {
   computers = observeHostComputers(localExecBridge);
   const localApplicationRpc = args => {
     if (args?.action === 'rokbot.manual-summary') return summarizeAgent(host, library, args.agentId);
+    if (args?.action === 'rokbot.auto-compaction-status') {
+      return host.transcript?.rokbotAutoCompaction?.getStatus?.() ?? { enabled: false, agents: {} };
+    }
     return host.requireHostExtensions().api('mcp').applicationRpc(args);
   };
   // Session list fields (last message time, pending cards) for every client.
@@ -131,7 +137,12 @@ try {
   const getHostHealth = () => {
     const base = host.getHealth();
     const searchIndex = host.hostExtensions?.api('content-search')?.getHealth?.();
-    return searchIndex ? { ...base, searchIndex } : base;
+    const autoCompaction = host.transcript?.rokbotAutoCompaction?.getStatus?.();
+    return {
+      ...base,
+      ...(searchIndex ? { searchIndex } : {}),
+      ...(autoCompaction ? { autoCompaction } : {}),
+    };
   };
   gateway = await library.startGatewayServer({
     api: decorateLocalMigrationApi({ api: decorateLocalSharingApi({ api: withSearchAnswer({ ...withListArrangement(preserveGatewayReplyFields(withLocalOnboarding(withLibraryCleanup(host.getApi(), host, library), host, { library })), listArrangement), localApplicationRpc }), host }), host }),

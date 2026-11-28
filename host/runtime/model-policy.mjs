@@ -7,20 +7,24 @@ export const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ma
 export const MAX_CATALOG_MODELS = 200;
 export const MAX_POLICY_MODELS = 250;
 
+/** Compute the output token reserve deducted from context capacity when calculating input budgets. */
+export function outputReserveFor(contextWindowTokens, { apiFormat, model, maxTokens, outputReserve } = {}) {
+  if (!Number.isSafeInteger(contextWindowTokens) || contextWindowTokens < 2) return 0;
+  if (Number.isSafeInteger(outputReserve) && outputReserve > 0) return outputReserve;
+  if (apiFormat === 'anthropic') {
+    const traits = claudeTraits(model || '');
+    return Number.isSafeInteger(maxTokens) && maxTokens > 0
+      ? Math.min(maxTokens, traits.maxOutput)
+      : Math.min(64_000, traits.maxOutput);
+  }
+  if (Number.isSafeInteger(maxTokens) && maxTokens > 0) return maxTokens;
+  return 0;
+}
+
 /** Compute a compaction threshold (75% of input budget after output reserve) for a context window. */
 export function summaryThresholdFor(contextWindowTokens, { apiFormat, model, maxTokens, outputReserve } = {}) {
   if (!Number.isSafeInteger(contextWindowTokens) || contextWindowTokens < 2) return 0;
-  let reserve = 0;
-  if (Number.isSafeInteger(outputReserve) && outputReserve > 0) {
-    reserve = outputReserve;
-  } else if (apiFormat === 'anthropic') {
-    const traits = claudeTraits(model || '');
-    reserve = Number.isSafeInteger(maxTokens) && maxTokens > 0
-      ? Math.min(maxTokens, traits.maxOutput)
-      : Math.min(64_000, traits.maxOutput);
-  } else if (Number.isSafeInteger(maxTokens) && maxTokens > 0) {
-    reserve = maxTokens;
-  }
+  const reserve = outputReserveFor(contextWindowTokens, { apiFormat, model, maxTokens, outputReserve });
   let budget = contextWindowTokens;
   if (reserve > 0 && contextWindowTokens > reserve) {
     budget = contextWindowTokens - reserve;

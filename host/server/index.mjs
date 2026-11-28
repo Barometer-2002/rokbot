@@ -20,6 +20,7 @@ import { pcmWav } from './voice-audio.mjs';
 import { AudioSpeech, SPEECH_RPC_PATH } from './audio-speech.mjs';
 import { AvatarImage, AVATAR_IMAGE_LOCAL_PATH, AVATAR_IMAGE_RPC_PATH } from './avatar-image.mjs';
 import { HarnessSettings } from './harness-settings.mjs';
+import { AutoCompactionSettings } from './auto-compaction-settings.mjs';
 import { Skills } from './skills.mjs';
 import { ExecutionNode } from './execution-node.mjs';
 import { TailcatNetwork, tailcatAdmin } from './tailcat.mjs';
@@ -240,6 +241,7 @@ export async function createSelfHostServer(options = {}) {
   const mediaServices = await new MediaServices(dataDir).load(), webServices = new WebServices(dataDir);
   const avatarImage = new AvatarImage({ media: mediaServices });
   const harness = await new HarnessSettings(dataDir).load();
+  const autoCompactionSettings = await new AutoCompactionSettings(dataDir).load();
   const prompts = await new PromptSettings(dataDir).load();
   const skills = await new Skills(dataDir, { hostDataDir }).load();
   await provisionTeachSkill(skills);
@@ -704,6 +706,17 @@ export async function createSelfHostServer(options = {}) {
         action: 'rokbot.manual-summary', agentId: summarize[1],
       });
       return sendJson(response, 200, { ...result, message: '上下文已压缩' });
+    }
+    if (path === '/admin/api/auto-compaction') {
+      if (method === 'GET') {
+        const status = await internalHostClient(hostUrl, internalToken)('localApplicationRpc', {
+          action: 'rokbot.auto-compaction-status',
+        }, { signal: AbortSignal.timeout(2500) }).catch(() => null);
+        return sendJson(response, 200, { settings: autoCompactionSettings.current(), status });
+      }
+      if (method === 'PUT') {
+        return sendJson(response, 200, { settings: await autoCompactionSettings.save(await jsonBody(request)) });
+      }
     }
     if (method === "POST" && path === "/admin/api/pairing-keys")
       return sendJson(response, 201, await auth.createPairing());
@@ -1626,6 +1639,7 @@ export async function createSelfHostServer(options = {}) {
         library.index.tail,
         profile.store.tail,
         harness.store.tail,
+        autoCompactionSettings.store.tail,
         prompts.store.tail,
         skills.store.tail,
         executionNode.store.tail,

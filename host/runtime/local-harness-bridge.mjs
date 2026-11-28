@@ -40,6 +40,8 @@ import {
   createModelChangeController, createProposeModelChangeTool, createTurnProvenance, describeRouteSummary,
   installModelChangeConfirmation, userTypedTextForRun,
 } from './model-change.mjs';
+import { installAutoCompaction } from './auto-compaction.mjs';
+import { isSummarizingAgent } from './host-summarize.mjs';
 import { Models } from '../server/models.mjs';
 
 const patchedLibraries = new WeakSet();
@@ -961,7 +963,10 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
     offeredTools: new Set(lastOfferedTools),
     installedSkillIds: getInstalledSkillIds(),
   });
-  const wrappedInference = wrapInferenceForSelfHosted(servedModels.wrapInference(inferenceExt?.port), {
+  const trackedInference = tm.rokbotAutoCompaction
+    ? tm.rokbotAutoCompaction.wrapInference(agentId, servedModels.wrapInference(inferenceExt?.port))
+    : servedModels.wrapInference(inferenceExt?.port);
+  const wrappedInference = wrapInferenceForSelfHosted(trackedInference, {
     getOfferedTools: () => lastOfferedTools,
     getInstalledSkillIds,
   });
@@ -1060,7 +1065,24 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
       typedText: options?.hidden === true || options?.appendUserMessage === false
         ? null
         : userTypedTextForRun(readSessionTranscriptEntries(tm, session), prompt),
-    }, () => runUnrecorded(prompt, options, ...rest));
+    }, async () => {
+      let result;
+      let threw = false;
+      try {
+        result = await runUnrecorded(prompt, options, ...rest);
+        return result;
+      } catch (error) {
+        threw = true;
+        throw error;
+      } finally {
+        if (!isSummarizingAgent(agentId) && !tm.rokbotAutoCompaction?.isCompacting?.(agentId)) {
+          tm.rokbotAutoCompaction?.onTurnFinished?.(agentId, {
+            aborted: Boolean(threw || result?.aborted || result?.pausedForUpgrade),
+            isGroupMemberTurn: groupTurn != null,
+          });
+        }
+      }
+    });
   }
   tm.rokbotBackgroundRecovery?.attachRunner(runner, agentId);
   runner.rokbotBeginGroupTurn = (capture) => {
@@ -1708,6 +1730,9 @@ export function installLocalHarnessBridge(library, { extensions, emitGatewayEven
           ? await this.tm.sessions.leaseBackgroundSession(agentId)
           : null;
         let leaseTransferred = false;
+        let userSendTracked = false;
+        this.tm.rokbotAutoCompaction?.beginUserSend?.(agentId);
+        userSendTracked = true;
         try {
           const session = leased ? leased.session : await this.tm.sessions.resolveBackgroundSession(agentId);
           const runner = this.tm.ensureRunnerRegistry({ extensions, emitGatewayEvent }).getRunner(session);
@@ -1799,7 +1824,10 @@ export function installLocalHarnessBridge(library, { extensions, emitGatewayEven
               this.tm.runLifecycle?.enqueueExclusiveRun
                 ? this.tm.runLifecycle.enqueueExclusiveRun(agentId, runRoom, { lane: 'user', source: 'group' })
                 : runRoom(),
-            ).finally(() => { leased?.[Symbol.dispose]?.(); });
+            ).finally(() => {
+              leased?.[Symbol.dispose]?.();
+              if (userSendTracked) this.tm.rokbotAutoCompaction?.endUserSend?.(agentId);
+            });
             leaseTransferred = true;
             if (options.awaitTurn === false) {
               void roomRun.catch((err) => { this.tm.hostLog?.(`group turn failed: ${err?.message ?? err}`, 'error'); });
@@ -1881,6 +1909,7 @@ export function installLocalHarnessBridge(library, { extensions, emitGatewayEven
               : runTurn(),
           ).finally(() => {
             leased?.[Symbol.dispose]?.();
+            if (userSendTracked) this.tm.rokbotAutoCompaction?.endUserSend?.(agentId);
           });
           leaseTransferred = true;
           if (options.awaitTurn === false) {
@@ -1892,7 +1921,10 @@ export function installLocalHarnessBridge(library, { extensions, emitGatewayEven
           await promised;
           return turnResult;
         } finally {
-          if (!leaseTransferred) leased?.[Symbol.dispose]?.();
+          if (!leaseTransferred) {
+            leased?.[Symbol.dispose]?.();
+            if (userSendTracked) this.tm.rokbotAutoCompaction?.endUserSend?.(agentId);
+          }
         }
       };
 
@@ -1971,6 +2003,14 @@ export function decorateHostExtensionsFor2bb5e41(extension, api, { context, libr
         context?.onStop?.(() => recovery.dispose());
         recovery.start();
       }
+    }
+    const autoCompaction = installAutoCompaction(api, {
+      library,
+      dataDir: process.env.ROKBOT_DATA_DIR ?? process.env.GROKBOT_DATA_DIR ?? process.env.ROKBOT_STATE_DIR ?? process.env.GROKBOT_STATE_DIR,
+      env: process.env,
+    });
+    if (autoCompaction) {
+      context?.onStop?.(() => autoCompaction.dispose());
     }
     api.ensureRunnerRegistry?.({ extensions: (id) => apis.get(id) });
     if (typeof api.runServerScheduledAutomation !== 'function' && api.automationRuntime?.runServerScheduledAutomation) {
