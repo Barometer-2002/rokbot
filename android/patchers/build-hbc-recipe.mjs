@@ -99,6 +99,7 @@ function loadOpcodeTable() {
 export const BACKEND_LOCAL_BYPASS_RPCS = [
   'aiserver.v1.GrokBotService/SendGrokBotUserMessage',
   'aiserver.v1.AiService/TranscribeAudio',
+  'aiserver.v1.AiService/TextToSpeech',
   'aiserver.v1.GrokBotService/GetGrokBotSendStatus',
   'aiserver.v1.GrokBotService/ListGrokBotAgents',
   'aiserver.v1.GrokBotService/MintSandVoiceCallSecret',
@@ -528,9 +529,9 @@ function buildPromiseResolveFalse(hbc) {
 }
 
 /**
- * Builds the tail-appended BackendClient.call / callPublic body with 22 local-bypass RPC checks.
+ * Builds the tail-appended BackendClient.call / callPublic body with local-bypass RPC checks (BACKEND_LOCAL_BYPASS_RPCS).
  */
-function buildBackendCallBody(hbc, innerClosureFnIdx) {
+export function buildBackendCallBody(hbc, innerClosureFnIdx) {
   const sidPost = requireStringId(hbc, 'post');
   const sidApply = requireStringId(hbc, 'apply');
   const rpcSids = BACKEND_LOCAL_BYPASS_RPCS.map(r => requireStringId(hbc, r));
@@ -958,7 +959,8 @@ export function buildAndroidHbcRecipes(origBuf) {
       bytecodeSize: callBody.length,
       nameId: anchors.call.nameId,
       numberRegCount: 0,
-      nonPointerRegCount: 1,
+      // buildBackendCallBody stores GC pointers (RPC string, Promise result) in r0.
+      nonPointerRegCount: 0,
       frameSize: Math.max(anchors.call.frameSize, 16),
       readCacheSize: Math.max(anchors.call.readCacheSize, 2),
       writeCacheSize: anchors.call.writeCacheSize,
@@ -977,7 +979,8 @@ export function buildAndroidHbcRecipes(origBuf) {
       bytecodeSize: callPublicBody.length,
       nameId: anchors.callPublic.nameId,
       numberRegCount: 0,
-      nonPointerRegCount: 1,
+      // buildBackendCallBody stores GC pointers (RPC string, Promise result) in r0.
+      nonPointerRegCount: 0,
       frameSize: Math.max(anchors.callPublic.frameSize, 16),
       readCacheSize: Math.max(anchors.callPublic.readCacheSize, 2),
       writeCacheSize: anchors.callPublic.writeCacheSize,
@@ -1011,8 +1014,9 @@ export function buildAndroidHbcRecipes(origBuf) {
       loopDepth: anchors.call.loopDepth,
       bytecodeSize: callBody.length,
       nameId: anchors.call.nameId,
-      numberRegCount: anchors.call.numberRegCount,
-      nonPointerRegCount: anchors.call.nonPointerRegCount,
+      numberRegCount: 0,
+      // buildBackendCallBody stores GC pointers (RPC string, Promise result) in r0.
+      nonPointerRegCount: 0,
       frameSize: Math.max(anchors.call.frameSize, 16),
       readCacheSize: Math.max(anchors.call.readCacheSize, 2),
       writeCacheSize: anchors.call.writeCacheSize,
@@ -1029,8 +1033,9 @@ export function buildAndroidHbcRecipes(origBuf) {
       loopDepth: anchors.callPublic.loopDepth,
       bytecodeSize: callPublicBody.length,
       nameId: anchors.callPublic.nameId,
-      numberRegCount: anchors.callPublic.numberRegCount,
-      nonPointerRegCount: anchors.callPublic.nonPointerRegCount,
+      numberRegCount: 0,
+      // buildBackendCallBody stores GC pointers (RPC string, Promise result) in r0.
+      nonPointerRegCount: 0,
       frameSize: Math.max(anchors.callPublic.frameSize, 16),
       readCacheSize: Math.max(anchors.callPublic.readCacheSize, 2),
       writeCacheSize: anchors.callPublic.writeCacheSize,

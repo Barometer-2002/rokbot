@@ -1,10 +1,23 @@
 import assert from 'node:assert/strict';
 import cp from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+
+import {
+  BACKEND_LOCAL_BYPASS_RPCS,
+  buildBackendCallBody,
+  discoverHbcAnchors,
+} from '../patchers/build-hbc-recipe.mjs';
+import {
+  loadBytepatchRecipe,
+  loadGatewayTemplateMetadata,
+  patchHermesBundleSafely,
+} from '../patchers/hermes.mjs';
+import { HbcVm } from './hbc-vm.mjs';
 
 // Voice memos (`voice_memo: true` text messages) are synthesized by the RN client itself through
 // /aiserver.v1.AiService/TextToSpeech ({ text, voiceId } -> { audio: base64, mimeType }). Without a
@@ -89,3 +102,171 @@ public class TextToSpeechRpcHarness {
   const out = cp.execFileSync(java, ['-cp', `${classes}:${androidJar}`, 'TextToSpeechRpcHarness'], { encoding: 'utf8' });
   assert.match(out, /TTS_RPC_OK/);
 });
+
+function buildSyntheticHbcWithBackendCall(extraStrings = []) {
+  const strings = ['', 'post', 'apply', ...BACKEND_LOCAL_BYPASS_RPCS, ...extraStrings];
+  const stringFirstId = new Map(strings.map((s, idx) => [s, idx]));
+  const callBody = buildBackendCallBody({ stringFirstId }, 0);
+
+  const align4 = n => (n + 3) & ~3;
+  const fhOff = 128;
+  const stOff = align4(fhOff + 12);
+  const ssOff = align4(stOff + 4 * strings.length);
+  const strChunks = strings.map(s => Buffer.from(s, 'latin1'));
+  const strOffsets = [];
+  let ssSize = 0;
+  for (const chunk of strChunks) {
+    assert.ok(chunk.length < 255);
+    strOffsets.push(ssSize);
+    ssSize += chunk.length;
+  }
+  const bcOff = align4(ssOff + ssSize);
+  const totalLen = bcOff + callBody.length + 20;
+  const buf = Buffer.alloc(totalLen);
+
+  // HBC v98 header fields read by parseHbc / parseHbcV98
+  buf.writeBigUInt64LE(0x1f1903c103bc1fc6n, 0);
+  buf.writeUInt32LE(98, 8);
+  buf.writeUInt32LE(totalLen, 32);
+  buf.writeUInt32LE(1, 40); // functionCount
+  buf.writeUInt32LE(strings.length, 52); // stringCount
+  buf.writeUInt32LE(ssSize, 60); // stringStorageSize
+
+  // SmallFuncHeader for fn[0]
+  const paramCount = 4;
+  const nonPtrRegs = 0;
+  const w0 = (bcOff & 0x01ffffff) | ((paramCount & 0x1f) << 25);
+  const w1 = (callBody.length & 0x3fff) | ((nonPtrRegs & 0x1f) << 27);
+  buf.writeUInt32LE(w0 >>> 0, fhOff);
+  buf.writeUInt32LE(w1 >>> 0, fhOff + 4);
+  buf[fhOff + 8] = 16; // frameSize
+  buf[fhOff + 9] = 2; // readCacheSize
+  buf[fhOff + 10] = 2; // writeCacheSize
+  buf[fhOff + 11] = 5; // flags: ProhibitConstruct | StrictMode
+
+  for (let i = 0; i < strings.length; i++) {
+    const word = ((strOffsets[i] & 0x7fffff) << 1) | ((strChunks[i].length & 0xff) << 24);
+    buf.writeUInt32LE(word >>> 0, stOff + 4 * i);
+    strChunks[i].copy(buf, ssOff + strOffsets[i]);
+  }
+  callBody.copy(buf, bcOff);
+  crypto.createHash('sha1').update(buf.subarray(0, totalLen - 20)).digest().copy(buf, totalLen - 20);
+  return buf;
+}
+
+test('BACKEND_LOCAL_BYPASS_RPCS includes aiserver.v1.AiService/TextToSpeech', () => {
+  assert.ok(
+    BACKEND_LOCAL_BYPASS_RPCS.includes('aiserver.v1.AiService/TextToSpeech'),
+    'BackendClient.call / callPublic whitelist must bypass cloud auth for TextToSpeech'
+  );
+});
+
+test('Android HBC recipes and manifest.json hashes/sizes match after regeneration', () => {
+  const recipesDir = path.join(NATIVE_ROOT, 'recipes');
+  const manifest = JSON.parse(fs.readFileSync(path.join(recipesDir, 'manifest.json'), 'utf8'));
+
+  for (const res of manifest.resources) {
+    const recipe = loadBytepatchRecipe(path.join(recipesDir, res.patch));
+    assert.equal(recipe.schema, 'rokbot-bytepatch/v1');
+    assert.equal(recipe.sourceSha256, manifest.hbcSha256);
+    assert.equal(recipe.targetSha256, res.targetSha256, `${res.patch} targetSha256 must match manifest`);
+    assert.equal(recipe.targetBytes, res.targetBytes, `${res.patch} targetBytes must match manifest`);
+  }
+
+  for (const suffix of ['-3283', '']) {
+    const metaPath = path.join(recipesDir, `gateway-template${suffix}.json`);
+    const metaRaw = fs.readFileSync(metaPath);
+    const meta = loadGatewayTemplateMetadata(metaPath);
+    const hbcRecipe = loadBytepatchRecipe(path.join(recipesDir, `gateway-template${suffix}.hbc.gbp.gz`));
+    const jsonRecipe = loadBytepatchRecipe(path.join(recipesDir, `gateway-template${suffix}.json.gbp.gz`));
+
+    assert.equal(meta.originalSha256, hbcRecipe.sourceSha256);
+    assert.equal(meta.templateSha256, hbcRecipe.targetSha256, `gateway-template${suffix}.json templateSha256 must match .hbc recipe`);
+    assert.equal(jsonRecipe.targetSha256, crypto.createHash('sha256').update(metaRaw).digest('hex'));
+    assert.equal(jsonRecipe.targetBytes, metaRaw.length);
+  }
+});
+
+test('buildBackendCallBody routes TextToSpeech directly to this.post (bypassing cloud auth) in HbcVm', () => {
+  const buf = buildSyntheticHbcWithBackendCall(['aiserver.v1.AiService/NotWhitelisted']);
+  const vm = new HbcVm(buf);
+  const calls = [];
+  const client = {
+    auth: {
+      validAccessToken() {
+        throw new Error('SandNetError notAuthenticated');
+      },
+    },
+    post(...args) {
+      calls.push({ thisArg: this, args });
+      return 'post-result';
+    },
+  };
+
+  for (const rpc of [
+    'aiserver.v1.AiService/TextToSpeech',
+    'aiserver.v1.AiService/TranscribeAudio',
+    'aiserver.v1.GrokBotService/MintSandVoiceCallSecret',
+  ]) {
+    calls.length = 0;
+    const req = { text: 'hello', voiceId: 'v1' };
+    const opts = { signal: 'sig' };
+    const out = vm.run(0, null, client, [rpc, req, opts]);
+    assert.equal(out, 'post-result');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].thisArg, client);
+    assert.deepEqual(calls[0].args, [rpc, req, undefined, opts]);
+  }
+
+  calls.length = 0;
+  // Non-whitelisted RPC falls through to the original async dispatch (starts at ReifyArgumentsStrict, opcode 162).
+  assert.throws(
+    () => vm.run(0, null, client, ['aiserver.v1.AiService/NotWhitelisted', {}, {}]),
+    /opcode 162 not supported by the test VM/
+  );
+  assert.equal(calls.length, 0);
+});
+
+const OFFICIAL_BUNDLES = [
+  { label: '1.27.0 (3283)', file: '/tmp/apk127/ai.x.grok.bot/assets/index.android.bundle' },
+  { label: '1.26.0 (3212)', file: '/tmp/apk126/base/assets/index.android.bundle' },
+];
+
+for (const { label, file } of OFFICIAL_BUNDLES) {
+  test(
+    `Patched ${label} bundle loads cleanly and BackendClient.call/callPublic bypass auth for TextToSpeech`,
+    { skip: !fs.existsSync(file) && `Official bundle not found at ${file}` },
+    () => {
+      const origBuf = fs.readFileSync(file);
+      const { anchors } = discoverHbcAnchors(origBuf);
+      const patched = patchHermesBundleSafely(origBuf, {
+        host: 'http://127.0.0.1:18080',
+        token: 'tok-voice',
+      });
+      assert.equal(patched.patched, true);
+      assert.equal(patched.bytepatchApplied, true);
+      assert.equal(patched.mode, 'bytepatch-hbc-synthesized');
+      assert.equal(patched.buffer.readUInt32LE(32), patched.buffer.length);
+      const expectedSha1 = crypto.createHash('sha1').update(patched.buffer.subarray(0, patched.buffer.length - 20)).digest();
+      assert.ok(patched.buffer.subarray(patched.buffer.length - 20).equals(expectedSha1));
+
+      const vm = new HbcVm(patched.buffer);
+      for (const fnAnchor of [anchors.call, anchors.callPublic]) {
+        const calls = [];
+        const client = {
+          post(...args) {
+            calls.push({ thisArg: this, args });
+            return 'ok';
+          },
+        };
+        const req = { text: '语音消息测试', voiceId: 'default' };
+        const opts = { timeoutMs: 30000 };
+        const res = vm.run(fnAnchor.index, null, client, ['aiserver.v1.AiService/TextToSpeech', req, opts]);
+        assert.equal(res, 'ok', `${label} ${fnAnchor.name} must return post() result`);
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0].thisArg, client);
+        assert.deepEqual(calls[0].args, ['aiserver.v1.AiService/TextToSpeech', req, undefined, opts]);
+      }
+    }
+  );
+}
