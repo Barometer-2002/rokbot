@@ -16,28 +16,34 @@ import {
   DATA_MESSAGE, MENU_LABELS, MENU_ORDER, SHEET_CHILD_INDEX, SUGGESTIONS_MESSAGE, applyConnectionEntry, applySettingsMenu, applySettingsRebrand,
 } from '../patchers/hermes-settings.mjs';
 import { entryBytes, readZip } from '../patchers/signing.mjs';
+import { parseHbc, stringAt } from './hbc-vm.mjs';
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const SRC = path.join(PROJECT_ROOT, 'android/companion/src/main/java/dev/rokbot/nativeapp');
 
-function resolveXapk() {
-  if (process.env.ROKBOT_ANDROID_TEST_XAPK !== undefined) {
-    const p = process.env.ROKBOT_ANDROID_TEST_XAPK.trim();
+function resolveXapk(name = 'grok-bot-1.26.0.xapk', envName = 'ROKBOT_ANDROID_TEST_XAPK') {
+  if (process.env[envName] !== undefined) {
+    const p = process.env[envName].trim();
     return p && fs.existsSync(p) ? p : null;
   }
   return [
-    path.join(PROJECT_ROOT, 'inputs/android/grok-bot-1.26.0.xapk'),
-    '/Volumes/ORICO/grokbot/inputs/android/grok-bot-1.26.0.xapk',
+    path.join(PROJECT_ROOT, 'inputs/android', name),
+    path.join('/Users/hongfaqiu/workspace/rokbot/inputs/android', name),
+    path.join('/Volumes/ORICO/grokbot/inputs/android', name),
   ].find(p => fs.existsSync(p)) || null;
 }
 const XAPK = resolveXapk();
 const skip = !XAPK && 'Official grok-bot-1.26.0.xapk not found; set ROKBOT_ANDROID_TEST_XAPK';
+const XAPK_127 = resolveXapk('grok-bot-1.27.0.xapk', 'ROKBOT_ANDROID_TEST_XAPK_127');
+const skip127 = !XAPK_127 && 'Official grok-bot-1.27.0.xapk not found; set ROKBOT_ANDROID_TEST_XAPK_127';
 
 const footerOk = buf =>
   buf.subarray(buf.length - 20).equals(crypto.createHash('sha1').update(buf.subarray(0, buf.length - 20)).digest());
 
 const SETTINGS_OFFSET = 30973717; // SettingsSheet bytecode in the pinned 1.26.0 bundle
 const SETTINGS_SIZE = 4376;
+const SETTINGS_OFFSET_127 = 34113089; // SettingsSheet bytecode in the pinned 1.27.0 bundle
+const SETTINGS_SIZE_127 = 4364;
 
 // HBC v98 sizes of every opcode the rokbot.6 feedback-group path executes.
 const SIZE = {
@@ -53,7 +59,7 @@ const EXY_LITERAL = 399145;
  * returns (exyUec: the connection label); `memo` stands for the render's memo cache (r7).
  * Returns the built group.
  */
-function runFeedbackGroup(fn, messages, sid, memo) {
+function runFeedbackGroup(fn, messages, sid, memo, { start = 3689, end = 3819, idShape = 347 } = {}) {
   const r = new Map();
   const i18n = { kind: 'i18n' };
   r.set(31, i18n);
@@ -68,10 +74,10 @@ function runFeedbackGroup(fn, messages, sid, memo) {
     return set(reg, v);
   };
   const visited = new Set();
-  let pc = 3689;
+  let pc = start;
   let steps = 0;
   const rd = n => r.get(n);
-  while (pc !== 3819) {
+  while (pc !== end) {
     assert.ok(++steps < 2000, 'runaway');
     assert.ok(pc >= 0 && pc < fn.length, `pc out of range +${pc}`);
     visited.add(pc);
@@ -135,7 +141,7 @@ function runFeedbackGroup(fn, messages, sid, memo) {
         let out;
         if (callee === i18n) {
           assert.equal(args[0].kind, 'object');
-          assert.equal(args[0].shape, 347, '{id}');
+          assert.equal(args[0].shape, idShape, '{id}');
           assert.ok(Object.hasOwn(messages, args[0].lit), `i18n message literal ${args[0].lit}`);
           out = messages[args[0].lit];
         } else if (callee.kind === 'push') {
@@ -168,8 +174,8 @@ function runFeedbackGroup(fn, messages, sid, memo) {
   return { group: rd(19), visited };
 }
 
-function loadOfficial() {
-  const xapk = readZip(fs.readFileSync(XAPK));
+function loadOfficial(xapkPath = XAPK) {
+  const xapk = readZip(fs.readFileSync(xapkPath));
   const base = readZip(entryBytes(xapk.entries.find(e => e.name === 'ai.x.grok.bot.apk')));
   return entryBytes(base.entries.find(e => e.name === 'assets/index.android.bundle'));
 }
@@ -389,6 +395,83 @@ test('Settings menu: real 1.26.0 bundle gets the rokbot section, decoded and exe
     assert.deepEqual(native.map(row => row.props.slots[0]),
       [labels.avatar, labels.models, labels.suggestions, labels.migrate, connLabel, labels.update], i18nLabel);
     // One shared onPress: the rokbot.3 no-op.
+    assert.ok(native.every(row => row.props.slots[1] === native[0].props.slots[1]));
+  }
+});
+
+test('Settings menu: real 1.27.0 bundle gets the rokbot section, decoded and executed', { skip: skip127 }, () => {
+  const orig = loadOfficial(XAPK_127);
+  const plain = patchHermesBundleSafely(orig, { rebrandSettings: false });
+  const conn = applyConnectionEntry(applySettingsRebrand(plain.buffer).buffer);
+  assert.equal(conn.applied, true, conn.reason);
+  const menu = applySettingsMenu(conn.buffer);
+  assert.equal(menu.applied, true, menu.reason);
+  assert.equal(menu.edits.length, 7);
+  assert.ok(menu.size <= 3665 - 2977, `fits the dead block (${menu.size})`);
+  assert.ok(footerOk(menu.buffer));
+  assert.equal(applySettingsMenu(menu.buffer).applied, false, 'not applied twice');
+
+  const ranges = [[1222, 1242], [2833, 2861], [2977, 3698], [3758, 3768], [3789, 3799], [4212, 4260]]
+    .map(([a, b]) => [SETTINGS_OFFSET_127 + a, SETTINGS_OFFSET_127 + b]);
+  for (let i = 0; i < conn.buffer.length - 20; i++) {
+    if (conn.buffer[i] !== menu.buffer[i]) assert.ok(ranges.some(([a, b]) => i >= a && i < b), `stray change at ${i}`);
+  }
+
+  const shipped = patchHermesBundleSafely(orig);
+  assert.equal(shipped.settingsRebrand.settingsMenu.applied, true, shipped.settingsRebrand.settingsMenu.reason);
+  assert.ok(shipped.buffer.equals(menu.buffer));
+  const paired = patchHermesBundleSafely(orig, { host: 'http://127.0.0.1:18080', token: 'tok-abc' });
+  const fnAt = buf => buf.subarray(SETTINGS_OFFSET_127, SETTINGS_OFFSET_127 + SETTINGS_SIZE_127);
+  assert.ok(fnAt(paired.gatewayTemplateHbc).equals(fnAt(menu.buffer)), 'paired template: same SettingsSheet');
+
+  const fn = fnAt(menu.buffer);
+  assert.deepEqual(builtArray(fn, 1226, 4), ['r14', 'r34', 'r28']);
+  assert.deepEqual(builtArray(fn, 2837, 6), ['r39', 'r23', 'r37', 'r36']);
+  const sheet = builtArray(fn, 4204, 17);
+  assert.equal(sheet.length, 17);
+  assert.deepEqual(sheet.slice(0, 5), ['r30', 'r29', 'r15', 'r9', 'r28']);
+  assert.equal(sheet.indexOf('r9'), SHEET_CHILD_INDEX);
+  assert.deepEqual([...fn.subarray(3827, 3830)], [16, 9, 19], 'Mov r9, r19 (the group)');
+
+  const h = parseHbc(menu.buffer);
+  const sid = new Proxy({}, { get: (_, id) => stringAt(menu.buffer, h, Number(id)) });
+  const memo = [];
+  memo[19] = { element: 'UsageGroup' };
+  memo[59] = { element: 'InsetGroupNavRow', label: 'Appearance' };
+  memo[70] = { element: 'InsetGroupNavRow', label: 'Language' };
+  memo[102] = 'stale deps';
+  memo[105] = { element: 'stale group' };
+
+  const EXY_LITERAL_127 = 417272;
+  const SUGGESTIONS_LITERAL_127 = 399000;
+  const cases = [
+    ['连接', '连接与诊断', MENU_LABELS.zh, '建议'],
+    ['連線', '连接与诊断', MENU_LABELS.zh, '建議'],
+    ['Connection', 'Connection & Diagnostics', MENU_LABELS.en, 'Suggestions'],
+    ['Verbindung', 'Verbindung & Diagnostics', { ...MENU_LABELS.en, suggestions: 'Input Vorschläge', migrate: 'Data Migration' }, 'Vorschläge'],
+  ];
+  assert.ok(!fn.subarray(3665, 3698).includes(Buffer.from([0x5e, 0x09, 0x07, 0x69])), 'no GetByIndex r9, r7, 105 left');
+  for (const [i18nLabel, connLabel, labels, suggestionsWord] of cases) {
+    const messages = { [EXY_LITERAL_127]: i18nLabel, [SUGGESTIONS_LITERAL_127]: suggestionsWord };
+    const { group, visited } = runFeedbackGroup(fn, messages, sid, memo, { start: 3665, end: 3799, idShape: 350 });
+    assert.ok(visited.has(3698) && visited.has(3768) && visited.has(3789), 'prologue, rokbot.3 row and tail all run');
+    assert.notEqual(group, memo[105]);
+    assert.equal(group.element, 'InsetGroup');
+    assert.equal(group.props.shape, 10821, '{header, children}');
+    assert.equal(group.props.slots[0], 'rokbot');
+    const rows = group.props.slots[1];
+    assert.equal(rows.length, 9);
+    assert.equal(rows[1], memo[59], 'official Appearance row');
+    assert.equal(rows[2], memo[70], 'official Language row');
+    assert.equal(rows[3], memo[19], 'official Usage row');
+    const native = [0, 4, 5, 6, 7, 8].map(i => rows[i]);
+    for (const row of native) {
+      assert.equal(row.element, 'InsetGroupNavRow');
+      assert.equal(row.props.shape, 11965, '{label, onPress}: chevron row like the official ones');
+      assert.equal(row.props.slots[1].kind, 'closure');
+    }
+    assert.deepEqual(native.map(row => row.props.slots[0]),
+      [labels.avatar, labels.models, labels.suggestions, labels.migrate, connLabel, labels.update], i18nLabel);
     assert.ok(native.every(row => row.props.slots[1] === native[0].props.slots[1]));
   }
 });
