@@ -368,7 +368,7 @@ export async function prepareTurnAttachments(attachmentPaths, { attachmentsExt, 
   return result;
 }
 
-function fallbackNextEntryId(entries, kind) {
+export function fallbackNextEntryId(entries, kind) {
   const existing = new Set((entries ?? []).map((e) => e.id));
   let idx = 0;
   const prefix = kind === 'user-attachment' ? 't0ua' : kind === 'user-message' ? 't' : 's';
@@ -379,7 +379,7 @@ function fallbackNextEntryId(entries, kind) {
   }
 }
 
-function fallbackCreateSendMessageEntry(id, message, timestampMs) {
+export function fallbackCreateSendMessageEntry(id, message, timestampMs) {
   const replyTo = message && typeof message === 'object' && 'reply_to' in message ? message.reply_to : undefined;
   return {
     kind: 'send-message',
@@ -529,7 +529,7 @@ function settledNormally(result) {
 }
 
 /** Post `text` as the bot's reply unless a send-message of this turn already carries it. */
-function postUndeliveredText(tm, session, text, entryIdsBeforeRun, { nextEntryId, createSendMessageEntry }) {
+export function postUndeliveredText(tm, session, text, entryIdsBeforeRun, { nextEntryId, createSendMessageEntry }) {
   if (!text) return false;
   const entries = readSessionTranscriptEntries(tm, session);
   if (alreadySentThisTurn(entries, entryIdsBeforeRun, text)) return false;
@@ -589,7 +589,7 @@ async function followUpUnbackedPromise(tm, session, runner, result, entryIdsBefo
   return nudged;
 }
 
-async function withBackgroundSessionLease(sessions, agentId, fn) {
+export async function withBackgroundSessionLease(sessions, agentId, fn) {
   if (typeof sessions?.leaseBackgroundSession === 'function') {
     const leased = await sessions.leaseBackgroundSession(agentId);
     try {
@@ -602,7 +602,7 @@ async function withBackgroundSessionLease(sessions, agentId, fn) {
   return await fn(session);
 }
 
-function readSessionTranscriptEntries(tm, session) {
+export function readSessionTranscriptEntries(tm, session) {
   const agentId = session.id;
   if (tm.sessions?.activeSession?.id === agentId && typeof tm.sessions?.getEntries === 'function') {
     return tm.sessions.getEntries();
