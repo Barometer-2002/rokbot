@@ -30,6 +30,7 @@ import {
   resolveDesktopUpdateSource,
 } from './updater.mjs';
 import { applyAsarUpdateAndRestart, canApplyAsarUpdate } from './asar-install.mjs';
+import { installMacAppUpdateAndRestart, MAC_INSTALL_ERROR_FILENAME } from './mac-install.mjs';
 import { createMigration } from './migrate-desktop.mjs';
 
 const clientRoot = path.dirname(fileURLToPath(import.meta.url));
@@ -273,6 +274,22 @@ async function showWorkspace() {
     onUnauthorized: unauthorized });
   const uploads = createAttachmentUploads({ profile, command: gateway.command,
     onProgress: progress => { if (!win.isDestroyed()) win.webContents.send('dune-rpc:main:e:attachment-commit-progress', progress); } });
+  const installErrorFile = path.join(profile, 'updates', MAC_INSTALL_ERROR_FILENAME);
+  const prepareBeforeQuit = async () => {
+    quitting = true;
+    await stopConnection();
+    await transport?.close?.().catch(() => {});
+    transport = null;
+    try { tray?.destroy?.(); tray = null; } catch {}
+  };
+  const showInstallErrorDialog = (title, err) => {
+    if (!win || win.isDestroyed()) return;
+    void dialog.showMessageBox(win, {
+      type: 'error',
+      message: title,
+      detail: err?.message || String(err),
+    }).catch(() => {});
+  };
   const updater = createDesktopUpdater({
     appVersion: app.getVersion(),
     profileDir: profile,
@@ -291,19 +308,22 @@ async function showWorkspace() {
     onStatus: status => { if (!win.isDestroyed()) win.webContents.send('dune-rpc:main:e:update-status', status); },
     canUseAsarUpdate: canApplyAsarUpdate,
     onInstallAsar: async info => {
-      await stopConnection();
-      await transport?.close?.().catch(() => {});
-      transport = null;
-      return applyAsarUpdateAndRestart({ ...info, quitApp: () => { quitting = true; app.quit(); } });
+      try {
+        return await applyAsarUpdateAndRestart({
+          ...info,
+          errorFile: installErrorFile,
+          beforeQuit: prepareBeforeQuit,
+          quitApp: () => { quitting = true; app.quit(); },
+        });
+      } catch (err) {
+        showInstallErrorDialog(localText('更新安装失败', 'Update installation failed'), err);
+        throw err;
+      }
     },
-    onInstallFile: async file => {
+    onInstallFile: async (file, version) => {
       if (isWindows && String(file).toLowerCase().endsWith('.exe')) {
         // Ensure child processes (transport / Tailcat) and tray handles release all install-dir locks before replacing.
-        quitting = true;
-        stopConnection();
-        await transport?.close?.().catch(() => {});
-        transport = null;
-        try { tray?.destroy?.(); tray = null; } catch {}
+        await prepareBeforeQuit();
         try {
           spawn('powershell.exe', buildWindowsDelayedInstallCommand(file, process.pid), {
             detached: true,
@@ -316,14 +336,36 @@ async function showWorkspace() {
         app.quit();
         return;
       }
+      if (process.platform === 'darwin') {
+        try {
+          await installMacAppUpdateAndRestart({
+            installerFile: file,
+            version,
+            resourcesDir: process.resourcesPath,
+            execPath: process.execPath,
+            errorFile: installErrorFile,
+            beforeQuit: prepareBeforeQuit,
+            quitApp: () => { quitting = true; app.quit(); },
+          });
+          return;
+        } catch (err) {
+          showInstallErrorDialog(localText('更新安装失败', 'Update installation failed'), err);
+          throw err;
+        }
+      }
       quitting = true;
       const openError = await shell.openPath(file);
       if (openError) throw new Error(openError);
       app.quit();
     },
   });
-  if (updater.status().delivery === 'in-app') {
-    if (updater.status().autoUpdateWhenIdle && updater.status().state.type !== 'ready') {
+  const startupUpdateStatus = updater.status();
+  if (startupUpdateStatus.delivery === 'in-app') {
+    if (
+      startupUpdateStatus.autoUpdateWhenIdle &&
+      startupUpdateStatus.state.type !== 'ready' &&
+      startupUpdateStatus.state.lastCheck?.result !== 'error'
+    ) {
       void updater.check();
     }
     const updatePoll = setInterval(() => {
@@ -402,6 +444,13 @@ async function showWorkspace() {
   await win.loadFile(path.join(payload, 'renderer/index.html'));
   updateMenu();
   finishPairingWindow(pairingWindow, connectWindow, connectionError);
+  if (startupUpdateStatus.state.lastCheck?.result === 'error' && startupUpdateStatus.state.lastCheck.errorMessage) {
+    win.webContents.send('dune-rpc:main:e:update-status', startupUpdateStatus);
+    showInstallErrorDialog(
+      localText('上次更新安装失败', 'Previous update failed to install'),
+      startupUpdateStatus.state.lastCheck.errorMessage,
+    );
+  }
 }
 
 const modelBridge = createModelBridge({

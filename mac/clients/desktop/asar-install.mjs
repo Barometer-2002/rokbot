@@ -3,6 +3,12 @@ import { constants } from 'node:fs';
 import { access, copyFile, lstat, mkdir, readFile, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import {
+  buildDarwinSwapScript,
+  MAC_INSTALL_ERROR_FILENAME,
+  resolveDarwinAppBundle,
+  stripQuarantineAttr,
+} from './mac-install.mjs';
 
 const execFileAsync = promisify(execFile);
 const WIN_INTEGRITY_RE = /\[\{"file":"resources\\\\app\.asar","alg":"SHA256","value":"([0-9a-f]{64})"\}\]/g;
@@ -241,21 +247,12 @@ export async function canApplyAsarUpdate(opts = {}) {
   }
 
   if (platform === 'darwin') {
-    let realResourcesDir;
+    const resolved = await resolveDarwinAppBundle({ resourcesDir: trimmedResourcesDir, execPath: trimmedExecPath });
+    if (!resolved.ok) return false;
     try {
-      realResourcesDir = await realpath(trimmedResourcesDir);
-    } catch {
-      return false;
-    }
-    const appBundle = path.resolve(realResourcesDir, '../..');
-    if (!appBundle.endsWith('.app') || appBundle.startsWith('/Volumes/') || appBundle.includes('/AppTranslocation/')) {
-      return false;
-    }
-    try {
-      await access(path.dirname(appBundle), constants.W_OK);
       await access('/usr/bin/codesign', constants.X_OK);
       await access('/usr/bin/plutil', constants.X_OK);
-      const { stderr } = await execFileAsync('/usr/bin/codesign', ['-dv', appBundle], { encoding: 'utf8' });
+      const { stderr } = await execFileAsync('/usr/bin/codesign', ['-dv', resolved.appBundle], { encoding: 'utf8' });
       return /^Signature=adhoc$/m.test(stderr);
     } catch {
       return false;
@@ -291,7 +288,12 @@ export async function applyAsarUpdateAndRestart(opts = {}) {
     version,
     resourcesDir,
     execPath,
+    beforeQuit = null,
     quitApp,
+    errorFile = '',
+    launchApp = true,
+    waitForPidExit = true,
+    pid = process.pid,
     platform = process.platform,
   } = opts;
   if (platform !== 'win32' && platform !== 'darwin' && platform !== 'linux') {
@@ -340,11 +342,10 @@ export async function applyAsarUpdateAndRestart(opts = {}) {
     resolvedExecPath = await realpath(trimmedExecPath);
   }
 
-  const stageRoot = path.join(path.dirname(trimmedAsarFile), `apply-${version}-${process.pid}`);
-  await rm(stageRoot, { recursive: true, force: true });
-  await mkdir(stageRoot, { recursive: true });
-
   if (platform === 'win32') {
+    const stageRoot = path.join(path.dirname(trimmedAsarFile), `apply-${version}-${pid}`);
+    await rm(stageRoot, { recursive: true, force: true });
+    await mkdir(stageRoot, { recursive: true });
     try {
       const stagedExe = path.join(stageRoot, path.basename(resolvedExecPath));
       const stagedAsar = path.join(stageRoot, 'app.asar');
@@ -358,7 +359,7 @@ export async function applyAsarUpdateAndRestart(opts = {}) {
       const bat = [
         '@echo off',
         'setlocal',
-        `set "PID=${process.pid}"`,
+        `set "PID=${pid}"`,
         ':waitloop',
         'tasklist /FI "PID eq %PID%" 2>NUL | findstr /R /C:" %PID% " >NUL',
         'if not errorlevel 1 (',
@@ -375,6 +376,7 @@ export async function applyAsarUpdateAndRestart(opts = {}) {
         `rmdir /S /Q "${esc(stageRoot)}"`,
       ].join('\r\n');
       await writeFile(cmdScript, bat, 'utf8');
+      if (typeof beforeQuit === 'function') await beforeQuit();
       const child = spawn('cmd.exe', ['/d', '/s', '/c', `"${cmdScript}"`], {
         detached: true,
         stdio: 'ignore',
@@ -382,7 +384,7 @@ export async function applyAsarUpdateAndRestart(opts = {}) {
         windowsVerbatimArguments: true,
       });
       child.unref();
-      quitApp();
+      quitApp?.();
       return;
     } catch (err) {
       await rm(stageRoot, { recursive: true, force: true }).catch(() => {});
@@ -391,11 +393,16 @@ export async function applyAsarUpdateAndRestart(opts = {}) {
   }
 
   if (platform === 'darwin') {
+    const resolved = await resolveDarwinAppBundle({ resourcesDir: trimmedResourcesDir, execPath });
+    if (!resolved.ok) {
+      throw Object.assign(new Error(resolved.message), { kind: resolved.code });
+    }
+    const { appBundle, parentDir, bundleName } = resolved;
+    const stageRoot = path.join(parentDir, `.rokbot-asar-update-${pid}-${Date.now()}`);
     const swapScript = path.join(stageRoot, 'apply-update.sh');
     try {
-      const realResourcesDir = await realpath(trimmedResourcesDir);
-      const appBundle = path.resolve(realResourcesDir, '../..');
-      const stagedApp = path.join(stageRoot, path.basename(appBundle));
+      await mkdir(stageRoot, { recursive: true });
+      const stagedApp = path.join(stageRoot, bundleName);
       const entitlementsPath = path.join(stageRoot, 'entitlements.plist');
       execFileSync('/usr/bin/ditto', [appBundle, stagedApp], { stdio: 'ignore' });
       await copyFile(trimmedAsarFile, path.join(stagedApp, 'Contents/Resources/app.asar'));
@@ -414,64 +421,59 @@ export async function applyAsarUpdateAndRestart(opts = {}) {
         stdio: ['ignore', 'pipe', 'ignore'],
       });
       await writeFile(entitlementsPath, entitlementsXml, 'utf8');
+      const signPageSize = process.arch === 'arm64' ? ['--pagesize', '16384'] : [];
       execFileSync('/usr/bin/codesign', [
         '--force', '--deep', '--sign', '-', '--options', 'runtime', '--timestamp=none',
-        '--entitlements', entitlementsPath, stagedApp,
+        ...signPageSize, '--entitlements', entitlementsPath, stagedApp,
       ], { timeout: 120000, stdio: 'ignore' });
+      await stripQuarantineAttr(stagedApp);
       execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', stagedApp], { timeout: 60000, stdio: 'ignore' });
 
-      const backupApp = `${appBundle}.backup-${process.pid}`;
-      const q = s => `'${String(s).replace(/'/g, `'\\''`)}'`;
-      const sh = [
-        '#!/bin/sh',
-        `PID=${process.pid}`,
-        'while kill -0 "$PID" 2>/dev/null; do sleep 0.1; done',
-        `APP=${q(appBundle)}`,
-        `STAGED=${q(stagedApp)}`,
-        `BACKUP=${q(backupApp)}`,
-        `ROOT=${q(stageRoot)}`,
-        'rm -rf "$BACKUP"',
-        'if mv "$APP" "$BACKUP"; then',
-        '  if mv "$STAGED" "$APP"; then',
-        '    rm -rf "$BACKUP" "$ROOT"',
-        '    open -n "$APP"',
-        '  else',
-        '    mv "$BACKUP" "$APP" 2>/dev/null || true',
-        '    rm -rf "$ROOT"',
-        '  fi',
-        'else',
-        '  rm -rf "$ROOT"',
-        'fi',
-      ].join('\n');
+      const backupApp = path.join(parentDir, `.${bundleName}.backup-${pid}`);
+      const resolvedErrorFile = errorFile || path.join(path.dirname(trimmedAsarFile), MAC_INSTALL_ERROR_FILENAME);
+      const sh = buildDarwinSwapScript({
+        pid,
+        appBundle,
+        stagedApp,
+        backupApp,
+        stageRoot,
+        errorFile: resolvedErrorFile,
+        version,
+        launchApp,
+        waitForPidExit,
+      });
       await writeFile(swapScript, sh, { mode: 0o755 });
     } catch (err) {
       await rm(stageRoot, { recursive: true, force: true }).catch(() => {});
       throw err;
     }
 
+    if (typeof beforeQuit === 'function') await beforeQuit();
     const child = spawn('/bin/sh', [swapScript], { detached: true, stdio: 'ignore' });
     child.unref();
-    quitApp();
+    quitApp?.();
     return;
   }
 
   if (platform === 'linux') {
     if (typeof execPath !== 'string' || !execPath.trim()) {
-      await rm(stageRoot, { recursive: true, force: true }).catch(() => {});
       throw new Error('Missing execPath for Linux ASAR update');
     }
+    const stageRoot = path.join(path.dirname(trimmedAsarFile), `apply-${version}-${pid}`);
+    await rm(stageRoot, { recursive: true, force: true });
+    await mkdir(stageRoot, { recursive: true });
     const swapScript = path.join(stageRoot, 'apply-update.sh');
     try {
       const realResourcesDir = await realpath(trimmedResourcesDir);
       const realExecPath = await realpath(execPath.trim());
       const targetAsar = path.join(realResourcesDir, 'app.asar');
       const stagedAsar = path.join(stageRoot, 'app.asar');
-      const backupAsar = path.join(realResourcesDir, `app.asar.backup-${process.pid}`);
+      const backupAsar = path.join(realResourcesDir, `app.asar.backup-${pid}`);
       await copyFile(trimmedAsarFile, stagedAsar);
       const q = s => `'${String(s).replace(/'/g, `'\\''`)}'`;
       const sh = [
         '#!/bin/sh',
-        `PID=${process.pid}`,
+        `PID=${pid}`,
         'while kill -0 "$PID" 2>/dev/null; do sleep 0.1; done',
         `TARGET=${q(targetAsar)}`,
         `STAGED=${q(stagedAsar)}`,
@@ -497,12 +499,12 @@ export async function applyAsarUpdateAndRestart(opts = {}) {
       await rm(stageRoot, { recursive: true, force: true }).catch(() => {});
       throw err;
     }
+    if (typeof beforeQuit === 'function') await beforeQuit();
     const child = spawn('/bin/sh', [swapScript], { detached: true, stdio: 'ignore' });
     child.unref();
-    quitApp();
+    quitApp?.();
     return;
   }
 
-  await rm(stageRoot, { recursive: true, force: true }).catch(() => {});
   throw new Error(`ASAR incremental swap is unsupported on ${platform}`);
 }
