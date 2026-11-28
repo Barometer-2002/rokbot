@@ -1,10 +1,20 @@
 import assert from 'node:assert/strict';
 import cp from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+
+import {
+  BACKEND_LOCAL_BYPASS_RPCS,
+  buildBackendCallBody,
+  discoverHbcAnchors,
+} from '../patchers/build-hbc-recipe.mjs';
+import { patchHermesBundleSafely } from '../patchers/hermes.mjs';
+import { entryBytes, readZip } from '../patchers/signing.mjs';
+import { HbcVm } from './hbc-vm.mjs';
 
 // Bot avatar page > Generate. The official RN client (1.26.0 build 3212, 1.27.0 build 3283) calls
 // /aiserver.v1.AiService/RunGenerateImage through the same RPC transport as TextToSpeech, with
@@ -90,3 +100,148 @@ public class AvatarImageRpcHarness {
   const out = cp.execFileSync(java, ['-cp', `${classes}:${androidJar}`, 'AvatarImageRpcHarness'], { encoding: 'utf8' });
   assert.match(out, /AVATAR_RPC_OK/);
 });
+
+function buildSyntheticHbcWithBackendCall(extraStrings = []) {
+  const strings = ['', 'post', 'apply', ...BACKEND_LOCAL_BYPASS_RPCS, ...extraStrings];
+  const stringFirstId = new Map(strings.map((s, idx) => [s, idx]));
+  const callBody = buildBackendCallBody({ stringFirstId }, 0);
+
+  const align4 = n => (n + 3) & ~3;
+  const fhOff = 128;
+  const stOff = align4(fhOff + 12);
+  const ssOff = align4(stOff + 4 * strings.length);
+  const strChunks = strings.map(s => Buffer.from(s, 'latin1'));
+  const strOffsets = [];
+  let ssSize = 0;
+  for (const chunk of strChunks) {
+    assert.ok(chunk.length < 255);
+    strOffsets.push(ssSize);
+    ssSize += chunk.length;
+  }
+  const bcOff = align4(ssOff + ssSize);
+  const totalLen = bcOff + callBody.length + 20;
+  const buf = Buffer.alloc(totalLen);
+
+  buf.writeBigUInt64LE(0x1f1903c103bc1fc6n, 0);
+  buf.writeUInt32LE(98, 8);
+  buf.writeUInt32LE(totalLen, 32);
+  buf.writeUInt32LE(1, 40);
+  buf.writeUInt32LE(strings.length, 52);
+  buf.writeUInt32LE(ssSize, 60);
+
+  const paramCount = 4;
+  const nonPtrRegs = 0;
+  const w0 = (bcOff & 0x01ffffff) | ((paramCount & 0x1f) << 25);
+  const w1 = (callBody.length & 0x3fff) | ((nonPtrRegs & 0x1f) << 27);
+  buf.writeUInt32LE(w0 >>> 0, fhOff);
+  buf.writeUInt32LE(w1 >>> 0, fhOff + 4);
+  buf[fhOff + 8] = 16;
+  buf[fhOff + 9] = 2;
+  buf[fhOff + 10] = 2;
+  buf[fhOff + 11] = 5;
+
+  for (let i = 0; i < strings.length; i++) {
+    const word = ((strOffsets[i] & 0x7fffff) << 1) | ((strChunks[i].length & 0xff) << 24);
+    buf.writeUInt32LE(word >>> 0, stOff + 4 * i);
+    strChunks[i].copy(buf, ssOff + strOffsets[i]);
+  }
+  callBody.copy(buf, bcOff);
+  crypto.createHash('sha1').update(buf.subarray(0, totalLen - 20)).digest().copy(buf, totalLen - 20);
+  return buf;
+}
+
+test('BACKEND_LOCAL_BYPASS_RPCS includes aiserver.v1.AiService/RunGenerateImage', () => {
+  assert.ok(
+    BACKEND_LOCAL_BYPASS_RPCS.includes('aiserver.v1.AiService/RunGenerateImage'),
+    'BackendClient.call / callPublic whitelist must bypass cloud auth for RunGenerateImage'
+  );
+});
+
+test('buildBackendCallBody routes RunGenerateImage directly to this.post (bypassing cloud auth) in HbcVm', () => {
+  const buf = buildSyntheticHbcWithBackendCall(['aiserver.v1.AiService/NotWhitelisted']);
+  const vm = new HbcVm(buf);
+  const calls = [];
+  const client = {
+    auth: {
+      validAccessToken() {
+        throw new Error('SandNetError notAuthenticated');
+      },
+    },
+    post(...args) {
+      calls.push({ thisArg: this, args });
+      return 'post-avatar-ok';
+    },
+  };
+
+  const req = { description: 'minimalist geometric fox', modelId: 'grok-4.5', maxMode: false, aspectRatio: '1:1' };
+  const opts = { signal: 'sig' };
+  const out = vm.run(0, null, client, ['aiserver.v1.AiService/RunGenerateImage', req, opts]);
+  assert.equal(out, 'post-avatar-ok');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].thisArg, client);
+  assert.deepEqual(calls[0].args, ['aiserver.v1.AiService/RunGenerateImage', req, undefined, opts]);
+
+  calls.length = 0;
+  assert.throws(
+    () => vm.run(0, null, client, ['aiserver.v1.AiService/NotWhitelisted', {}, {}]),
+    /opcode 162 not supported by the test VM/
+  );
+  assert.equal(calls.length, 0);
+});
+
+const PROJECT_ROOT = path.resolve(NATIVE_ROOT, '..');
+const OFFICIAL_XAPKS = [
+  {
+    label: '1.27.0 (3283)',
+    xapk: [
+      process.env.ROKBOT_ANDROID_TEST_XAPK_127,
+      path.join(PROJECT_ROOT, 'inputs/android/grok-bot-1.27.0.xapk'),
+      '/Volumes/ORICO/grokbot/inputs/android/grok-bot-1.27.0.xapk',
+    ].find(p => p && fs.existsSync(p)) || null,
+  },
+  {
+    label: '1.26.0 (3212)',
+    xapk: [
+      process.env.ROKBOT_ANDROID_TEST_XAPK,
+      path.join(PROJECT_ROOT, 'inputs/android/grok-bot-1.26.0.xapk'),
+      '/Volumes/ORICO/grokbot/inputs/android/grok-bot-1.26.0.xapk',
+    ].find(p => p && fs.existsSync(p)) || null,
+  },
+];
+
+for (const { label, xapk } of OFFICIAL_XAPKS) {
+  test(
+    `Patched ${label} bundle bypasses cloud auth for RunGenerateImage in BackendClient.call/callPublic`,
+    { skip: !xapk && `Official ${label} XAPK not found` },
+    () => {
+      const xz = readZip(fs.readFileSync(xapk));
+      const base = readZip(entryBytes(xz.entries.find(e => e.name === 'ai.x.grok.bot.apk')));
+      const origBuf = entryBytes(base.entries.find(e => e.name === 'assets/index.android.bundle'));
+      const { anchors } = discoverHbcAnchors(origBuf);
+      const patched = patchHermesBundleSafely(origBuf, {
+        host: 'http://127.0.0.1:18080',
+        token: 'tok-avatar',
+      });
+      assert.equal(patched.patched, true);
+      assert.equal(patched.mode, 'bytepatch-hbc-synthesized');
+
+      const vm = new HbcVm(patched.buffer);
+      for (const fnAnchor of [anchors.call, anchors.callPublic]) {
+        const calls = [];
+        const client = {
+          post(...args) {
+            calls.push({ thisArg: this, args });
+            return 'avatar-ok';
+          },
+        };
+        const req = { description: 'cyberpunk owl', modelId: 'grok-4.5', maxMode: false, aspectRatio: '1:1' };
+        const opts = { timeoutMs: 30000 };
+        const res = vm.run(fnAnchor.index, null, client, ['aiserver.v1.AiService/RunGenerateImage', req, opts]);
+        assert.equal(res, 'avatar-ok', `${label} ${fnAnchor.name} must return post() result`);
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0].thisArg, client);
+        assert.deepEqual(calls[0].args, ['aiserver.v1.AiService/RunGenerateImage', req, undefined, opts]);
+      }
+    }
+  );
+}

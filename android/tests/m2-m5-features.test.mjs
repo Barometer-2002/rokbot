@@ -2948,7 +2948,7 @@ test(
   const realMeta = loadGatewayTemplateMetadata(path.join(NATIVE_ROOT, 'recipes/gateway-template.json'));
   assert.equal(realMeta.bodyOffset, 38303476);
   assert.equal(realMeta.bodyCapacity, 24600);
-  assert.equal(realMeta.bodyLengthOffset, 38328832);
+  assert.equal(realMeta.bodyLengthOffset, 38328852);
 
   const tplJsonRaw = fs.readFileSync(path.join(NATIVE_ROOT, 'recipes/gateway-template.json'));
   const tplJsonGbp = loadBytepatchRecipe(path.join(NATIVE_ROOT, 'recipes/gateway-template.json.gbp.gz'));
@@ -3027,7 +3027,7 @@ test(
   const bodyEnd = realMeta.bodyOffset + realMeta.bodyCapacity;
   assert.equal(bodyEnd, 0x248d70c);
   const expectedSids = [
-    8322, 6128, 8287, 8309, 8313, 8314, 87633, 96042, 95969, 89137, 67947, 95958,
+    8322, 6128, 8287, 6420, 8309, 8313, 8314, 87633, 96042, 95969, 89137, 67947, 95958,
     95997, 95976, 80996, 90079, 77443, 95986, 95956, 6442, 75196, 96013, 96069,
   ];
   for (const fid of [26618, 26620]) {
@@ -3036,12 +3036,12 @@ test(
     assert.ok(fn.bcOff >= bodyEnd, `fn[${fid}] bytecode must sit >= 0x248d70c`);
     if (fid === 26618) assert.ok(fn.lo >= bodyEnd, 'LFH[26618] must sit >= 0x248d70c');
     else assert.equal(fn.lo, 0x2253f38);
-    assert.equal(fn.bcSz, 371);
+    assert.equal(fn.bcSz, 382);
     assert.equal(fn.readCache, 2);
     const code = pairedRes.buffer.subarray(fn.bcOff, fn.bcOff + fn.bcSz);
     let pos = 3; // after LoadParam r0, 1
     const seenSids = [];
-    for (let i = 0; i < 23; i++) {
+    for (let i = 0; i < 24; i++) {
       const op = code[pos];
       if (op === 144) {
         seenSids.push(code.readUInt16LE(pos + 2));
@@ -3052,7 +3052,7 @@ test(
         pos += 6;
       }
       assert.equal(code[pos], 212, `fn[${fid}] RPC check #${i} must use JStrictEqualLong (212)`);
-      assert.equal(pos + code.readInt32LE(pos + 1), 320, `fn[${fid}] JStrictEqualLong must jump to bypass@320`);
+      assert.equal(pos + code.readInt32LE(pos + 1), 331, `fn[${fid}] JStrictEqualLong must jump to bypass@331`);
       pos += 7;
     }
     assert.deepEqual(seenSids, expectedSids);

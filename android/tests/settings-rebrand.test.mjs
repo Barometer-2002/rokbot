@@ -118,7 +118,7 @@ test(
     assert.equal(meta.templateSha256, crypto.createHash('sha256').update(paired.gatewayTemplateHbc).digest('hex'));
     assert.notEqual(meta.templateSha256, JSON.parse(plain.gatewayTemplateJson.toString('utf8')).templateSha256);
     assert.equal(meta.bodyOffset, 38303476);
-    assert.equal(meta.bodyLengthOffset, 38328832);
+    assert.equal(meta.bodyLengthOffset, 38328852);
     assert.ok(footerOk(paired.gatewayTemplateHbc));
     assert.ok(footerOk(paired.buffer));
     for (const buf of [paired.buffer, paired.gatewayTemplateHbc]) {

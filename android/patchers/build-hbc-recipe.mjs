@@ -100,6 +100,7 @@ export const BACKEND_LOCAL_BYPASS_RPCS = [
   'aiserver.v1.GrokBotService/SendGrokBotUserMessage',
   'aiserver.v1.AiService/TranscribeAudio',
   'aiserver.v1.AiService/TextToSpeech',
+  'aiserver.v1.AiService/RunGenerateImage',
   'aiserver.v1.GrokBotService/GetGrokBotSendStatus',
   'aiserver.v1.GrokBotService/ListGrokBotAgents',
   'aiserver.v1.GrokBotService/MintSandVoiceCallSecret',
