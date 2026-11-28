@@ -1816,6 +1816,35 @@ public class RokBotBootstrap {
         return false;
     }
 
+    private static boolean hasUsageSubtitleInRow(View view, View host, float density) {
+        if (view instanceof TextView && hasNotificationsSubtitleSibling(view, host, density)) {
+            return true;
+        }
+        if (host instanceof ViewGroup) {
+            return containsUsageLabelWithSubtitle((ViewGroup) host, host, density, 0);
+        }
+        return false;
+    }
+
+    private static boolean containsUsageLabelWithSubtitle(ViewGroup group, View host, float density, int depth) {
+        if (group == null || depth > 2) return false;
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child == null || child.getVisibility() != View.VISIBLE) continue;
+            if (child instanceof TextView) {
+                String t = extractViewText(child);
+                if (t != null && matchesUsageLabel(t.trim()) && hasNotificationsSubtitleSibling(child, host, density)) {
+                    return true;
+                }
+            } else if (child instanceof ViewGroup) {
+                if (containsUsageLabelWithSubtitle((ViewGroup) child, host, density, depth + 1)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static boolean matchesLabelOrCommaPrefix(String s, String exact, boolean ignoreCase) {
         if (s == null) return false;
         if (ignoreCase) {
@@ -2080,6 +2109,11 @@ public class RokBotBootstrap {
                     && !hasMultiTabRowSibling(view)) ? LibraryActivity.class : null;
         }
         if (matchesUsageLabel(s)) {
+            // Bot detail top "Model & Status" card's Usage row carries a vertical detail subtitle
+            // and routes through BotProfileCardBridge (/bot/action) with EXTRA_AGENT_ID; let RN onPress handle it.
+            if (hasUsageSubtitleInRow(view, host, density)) {
+                return null;
+            }
             return (paired && isInteractiveTarget && effW >= 240f && effH >= 40f && effH <= 140f) ? UsageActivity.class : null;
         }
         if (matchesComputersLabel(s)) {
