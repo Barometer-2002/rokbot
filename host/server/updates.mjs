@@ -62,6 +62,40 @@ const PLATFORM_MAP = new Map([
   ['linux-arm64', { platform: 'linux', defaultTarget: 'linux-arm64' }],
 ]);
 
+const TARGET_PLATFORMS = new Set([
+  'android',
+  'ios',
+  'darwin-arm64',
+  'darwin-x64',
+  'win32-x64',
+  'linux-x64',
+  'linux-arm64',
+]);
+
+function effectiveTargetPlatform(release) {
+  const rawTarget = String(release?.targetPlatform ?? '').trim().toLowerCase();
+  if (rawTarget) return rawTarget;
+  const platform = String(release?.platform ?? '').trim().toLowerCase();
+  const filename = String(release?.filename ?? '');
+  if (platform === 'macos' && /-x64\.(?:dmg|zip)$/i.test(filename)) return 'darwin-x64';
+  if (platform === 'linux' && /(?:-|_)arm64\.(?:deb|appimage|tar\.gz)$/i.test(filename)) return 'linux-arm64';
+  return PLATFORM_MAP.get(platform)?.defaultTarget ?? null;
+}
+
+function pickLatestRelease(candidates) {
+  let best = null;
+  let bestTime = Number.NEGATIVE_INFINITY;
+  for (const candidate of candidates) {
+    const parsed = Date.parse(candidate?.publishedAt ?? '');
+    const ts = Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+    if (!best || ts > bestTime) {
+      best = candidate;
+      bestTime = ts;
+    }
+  }
+  return best;
+}
+
 const OP_END = 0x00;
 const OP_COPY = 0x01;
 const OP_ADD = 0x02;
@@ -1225,12 +1259,22 @@ export class UpdatesManager {
       };
     }
 
-    const deltaRefs = Array.isArray(input.generateDeltaFrom)
-      ? input.generateDeltaFrom
-      : (input.generateDeltaFrom ? [input.generateDeltaFrom] : []);
+    if (input.skipMissingDeltaBaseline !== undefined) {
+      check(typeof input.skipMissingDeltaBaseline === 'boolean', 400, '发布参数无效');
+    }
+    const skipMissingDeltaBaseline = input.skipMissingDeltaBaseline === true;
 
+    const deltaRefs = (Array.isArray(input.generateDeltaFrom)
+      ? input.generateDeltaFrom
+      : (input.generateDeltaFrom ? [input.generateDeltaFrom] : []))
+      .map(ref => String(ref ?? '').trim())
+      .filter(Boolean);
+
+    let deltaResults = [];
     if (deltaRefs.length > 0 && platform !== 'ios') {
-      await this.attachGeneratedDeltas(record, realArtifactPath, deltaRefs);
+      deltaResults = await this.attachGeneratedDeltas(record, realArtifactPath, deltaRefs, {
+        skipMissingDeltaBaseline,
+      });
     }
 
     await this.store.mutate(state => {
@@ -1241,10 +1285,78 @@ export class UpdatesManager {
       ok: true,
       release: this.publicRelease(record, origin),
       manifest: this.buildManifest(record, origin, record.targetPlatform),
+      deltaResults,
     };
   }
 
-  async attachGeneratedDeltas(record, targetPath, deltaRefs) {
+  resolveDeltaBaseline(record, rawRef) {
+    const key = String(rawRef ?? '').trim();
+    if (!key) return null;
+
+    const platform = record.platform;
+    const targetPlatform = effectiveTargetPlatform(record);
+    const priorReleases = this.store.value.releases.filter(r => r.id !== record.id);
+    const pickBest = list => {
+      if (!list.length) return null;
+      const sameTrack = list.filter(r => r.track === record.track);
+      return pickLatestRelease(sameTrack.length > 0 ? sameTrack : list);
+    };
+
+    const byId = priorReleases.find(r => r.id === key);
+    if (byId) {
+      if (byId.platform === platform && effectiveTargetPlatform(byId) === targetPlatform) {
+        return { prior: byId, baseFilename: byId.filename, matchedBy: 'id' };
+      }
+      return null;
+    }
+
+    const byFilenameOnPlatform = priorReleases.filter(
+      r => r.platform === platform && r.filename === key,
+    );
+    if (byFilenameOnPlatform.length > 0) {
+      const sameTarget = byFilenameOnPlatform.filter(
+        r => effectiveTargetPlatform(r) === targetPlatform,
+      );
+      const chosen = pickBest(sameTarget);
+      return chosen
+        ? { prior: chosen, baseFilename: chosen.filename, matchedBy: 'filename' }
+        : null;
+    }
+
+    const keyLower = key.toLowerCase();
+    const mapped = PLATFORM_MAP.get(keyLower);
+    if (mapped) {
+      if (mapped.platform !== platform) return null;
+      if (TARGET_PLATFORMS.has(keyLower) && keyLower !== targetPlatform) return null;
+      const sameTarget = priorReleases.filter(
+        r => r.platform === platform && effectiveTargetPlatform(r) === targetPlatform,
+      );
+      const chosen = pickBest(sameTarget);
+      if (!chosen) return null;
+      return {
+        prior: chosen,
+        baseFilename: chosen.filename,
+        matchedBy: TARGET_PLATFORMS.has(keyLower) ? 'targetPlatform' : 'platformAlias',
+      };
+    }
+
+    const ext = nodePath.extname(key).toLowerCase();
+    if (ALLOWED_EXTENSIONS.has(ext)) {
+      const safeName = safeFilename(key, { requireAllowedExt: true });
+      if (platform === 'macos') {
+        if (/-x64\.(?:dmg|zip)$/i.test(safeName) && targetPlatform !== 'darwin-x64') return null;
+        if (/-arm64\.(?:dmg|zip)$/i.test(safeName) && targetPlatform !== 'darwin-arm64') return null;
+      } else if (platform === 'linux') {
+        if (/(?:-|_)arm64\.(?:deb|appimage|tar\.gz)$/i.test(safeName) && targetPlatform !== 'linux-arm64') return null;
+        if (/(?:-|_)x64\.(?:deb|appimage|tar\.gz)$/i.test(safeName) && targetPlatform !== 'linux-x64') return null;
+      }
+      return { prior: null, baseFilename: safeName, matchedBy: 'artifactFile' };
+    }
+
+    return null;
+  }
+
+  async attachGeneratedDeltas(record, targetPath, deltaRefs, { skipMissingDeltaBaseline = false } = {}) {
     const platform = record.platform;
     const platformDir = nodePath.join(this.artifactsDir, platform);
     await assertSafeDirectory(this.deltasDir, this.root);
@@ -1263,28 +1375,101 @@ export class UpdatesManager {
       realTargetAsarPath = realTarget;
     }
 
-    const seenBaseSha = new Set();
-    const seenAsarBaseSha = new Set();
+    const deltaResults = [];
+    const resolvedTargets = [];
 
     for (const ref of deltaRefs) {
       const key = String(ref ?? '').trim();
       if (!key) continue;
-      const prior = this.store.value.releases.find(
-        r => r.platform === platform && (r.id === key || r.filename === key),
-      );
-      const baseFilename = prior?.filename ?? safeFilename(key);
-      const basePath = containedPath(platformDir, baseFilename);
-      const { info: baseStat, realTarget: realBasePath } = await assertNoSymlinkFile(
-        basePath,
-        platformDir,
-        this.root,
-        { missingStatus: 404, missingMessage: '未找到用于生成增量补丁的基础版本文件' },
-      );
+      const resolved = this.resolveDeltaBaseline(record, key);
+      if (!resolved) {
+        const missingMessage = `未找到可用于生成增量的基础版本：${key}`;
+        if (!skipMissingDeltaBaseline) {
+          throw new HttpError(400, missingMessage);
+        }
+        deltaResults.push({
+          ref: key,
+          kind: 'installer',
+          status: 'skipped',
+          reason: 'baseline_not_found',
+          message: missingMessage,
+          fromReleaseId: null,
+          baseFilename: null,
+        });
+        continue;
+      }
+
+      const basePath = containedPath(platformDir, resolved.baseFilename);
+      let baseStat;
+      let realBasePath;
+      try {
+        ({ info: baseStat, realTarget: realBasePath } = await assertNoSymlinkFile(
+          basePath,
+          platformDir,
+          this.root,
+          { missingStatus: 404, missingMessage: '未找到用于生成增量补丁的基础版本文件' },
+        ));
+      } catch (error) {
+        if (error instanceof HttpError && error.status === 404) {
+          const missingMessage = `未找到可用于生成增量的基础版本：${key}`;
+          if (!skipMissingDeltaBaseline) {
+            throw new HttpError(400, missingMessage);
+          }
+          deltaResults.push({
+            ref: key,
+            kind: 'installer',
+            status: 'skipped',
+            reason: resolved.prior ? 'base_file_missing' : 'baseline_not_found',
+            message: missingMessage,
+            fromReleaseId: resolved.prior?.id ?? null,
+            baseFilename: resolved.prior ? resolved.baseFilename : null,
+            ...(resolved.prior ? { matchedBy: resolved.matchedBy } : {}),
+          });
+          continue;
+        }
+        throw error;
+      }
+
       check(baseStat.size <= this.maxDeltaBytes, 400, '基础版本文件过大，无法生成增量补丁');
+      resolvedTargets.push({
+        ref: key,
+        prior: resolved.prior,
+        baseFilename: resolved.baseFilename,
+        matchedBy: resolved.matchedBy,
+        realBasePath,
+      });
+    }
+
+    const seenBaseSha = new Set();
+    const seenAsarBaseSha = new Set();
+
+    for (const target of resolvedTargets) {
+      const { ref, prior, baseFilename, matchedBy, realBasePath } = target;
       const baseSha = await sha256File(realBasePath);
 
-      if (baseSha !== record.sha256 && !seenBaseSha.has(baseSha)) {
+      if (baseSha === record.sha256) {
+        deltaResults.push({
+          ref,
+          kind: 'installer',
+          status: 'skipped',
+          reason: 'identical_to_target',
+          fromReleaseId: prior?.id ?? null,
+          baseFilename,
+          matchedBy,
+        });
+      } else if (seenBaseSha.has(baseSha)) {
+        deltaResults.push({
+          ref,
+          kind: 'installer',
+          status: 'skipped',
+          reason: 'duplicate_base',
+          fromReleaseId: prior?.id ?? null,
+          baseFilename,
+          matchedBy,
+        });
+      } else {
         seenBaseSha.add(baseSha);
+        const format = platform === 'android' ? 'RBDELTA1' : 'RBD1';
         const built = await runUpdatesWorker({
           op: 'generate-delta',
           format: platform === 'android' ? 'rbdelta1' : 'rbd1',
@@ -1292,7 +1477,19 @@ export class UpdatesManager {
           targetPath: realTargetPath,
           maxDeltaBytes: this.maxDeltaBytes,
         });
-        if (!built.skipped) {
+        if (built.skipped) {
+          deltaResults.push({
+            ref,
+            kind: 'installer',
+            status: 'skipped',
+            reason: 'delta_not_smaller',
+            fromReleaseId: prior?.id ?? null,
+            baseFilename,
+            matchedBy,
+            baseSize: built.baseSize,
+            targetSize: built.targetSize,
+          });
+        } else {
           const deltaBuf = Buffer.from(
             built.deltaBytes.buffer,
             built.deltaBytes.byteOffset,
@@ -1303,12 +1500,13 @@ export class UpdatesManager {
           if (platform === 'android') {
             record.deltas.push({
               fromReleaseId: prior?.id ?? null,
+              baseFilename,
               fromSha256: baseSha,
               fromApkSha256: baseSha,
               baseSha256: baseSha,
               baseSize: built.baseSize,
               ...(prior?.versionCode ? { fromVersionCode: prior.versionCode } : {}),
-              format: 'RBDELTA1',
+              format,
               filename: deltaName,
               sha256: built.deltaSha,
               size: built.deltaSize,
@@ -1316,58 +1514,168 @@ export class UpdatesManager {
           } else {
             record.deltas.push({
               fromReleaseId: prior?.id ?? null,
+              baseFilename,
               baseSha256: baseSha,
               baseSize: built.baseSize,
-              format: 'RBD1',
+              format,
               filename: deltaName,
               sha256: built.deltaSha,
               size: built.deltaSize,
             });
           }
+          deltaResults.push({
+            ref,
+            kind: 'installer',
+            status: 'generated',
+            fromReleaseId: prior?.id ?? null,
+            baseFilename,
+            matchedBy,
+            filename: deltaName,
+            format,
+            sha256: built.deltaSha,
+            size: built.deltaSize,
+            baseSize: built.baseSize,
+            targetSize: built.targetSize,
+          });
         }
       }
 
-      if (realTargetAsarPath && prior?.asarFilename) {
+      if (realTargetAsarPath) {
+        if (!prior?.asarFilename) {
+          deltaResults.push({
+            ref,
+            kind: 'asar',
+            status: 'skipped',
+            reason: 'base_asar_missing',
+            fromReleaseId: prior?.id ?? null,
+            baseFilename: null,
+            matchedBy,
+          });
+          continue;
+        }
         const baseAsarPath = containedPath(platformDir, prior.asarFilename);
-        const baseAsarResolved = await assertNoSymlinkFile(baseAsarPath, platformDir, this.root).catch(() => null);
-        if (baseAsarResolved && baseAsarResolved.info.size <= this.maxDeltaBytes) {
-          const baseAsarSha = await sha256File(baseAsarResolved.realTarget);
-          if (baseAsarSha !== record.asarSha256 && !seenAsarBaseSha.has(baseAsarSha)) {
-            seenAsarBaseSha.add(baseAsarSha);
-            const built = await runUpdatesWorker({
-              op: 'generate-delta',
-              format: 'rbd1',
-              basePath: baseAsarResolved.realTarget,
-              targetPath: realTargetAsarPath,
-              maxDeltaBytes: this.maxDeltaBytes,
+        let baseAsarResolved = null;
+        try {
+          baseAsarResolved = await assertNoSymlinkFile(
+            baseAsarPath,
+            platformDir,
+            this.root,
+            { missingStatus: 404, missingMessage: '指定的 ASAR 文件不存在' },
+          );
+        } catch (error) {
+          if (error instanceof HttpError && error.status === 404) {
+            deltaResults.push({
+              ref,
+              kind: 'asar',
+              status: 'skipped',
+              reason: 'base_asar_file_missing',
+              fromReleaseId: prior.id,
+              baseFilename: prior.asarFilename,
+              matchedBy,
             });
-            if (!built.skipped) {
-              const deltaBuf = Buffer.from(
-                built.deltaBytes.buffer,
-                built.deltaBytes.byteOffset,
-                built.deltaBytes.byteLength,
-              );
-              const baseHeader = await readAsarHeaderInfo(baseAsarResolved.realTarget);
-              const deltaName = `${record.targetPlatform}-asar-${baseAsarSha.slice(0, 12)}-to-${record.asarSha256.slice(0, 12)}.rbdelta`;
-              await writePrivate(containedPath(this.deltasDir, deltaName), deltaBuf);
-              record.asarDeltas.push({
-                fromReleaseId: prior.id,
-                baseSha256: baseAsarSha,
-                baseSize: built.baseSize,
-                baseHeaderSha256: baseHeader.headerSha256,
-                targetSha256: record.asarSha256,
-                targetSize: built.targetSize,
-                targetHeaderSha256: record.asarHeaderSha256,
-                format: 'RBD1',
-                filename: deltaName,
-                sha256: built.deltaSha,
-                size: built.deltaSize,
-              });
-            }
+            continue;
+          }
+          throw error;
+        }
+
+        if (baseAsarResolved.info.size > this.maxDeltaBytes) {
+          deltaResults.push({
+            ref,
+            kind: 'asar',
+            status: 'skipped',
+            reason: 'base_asar_too_large',
+            fromReleaseId: prior.id,
+            baseFilename: prior.asarFilename,
+            matchedBy,
+          });
+          continue;
+        }
+
+        const baseAsarSha = await sha256File(baseAsarResolved.realTarget);
+        if (baseAsarSha === record.asarSha256) {
+          deltaResults.push({
+            ref,
+            kind: 'asar',
+            status: 'skipped',
+            reason: 'identical_to_target',
+            fromReleaseId: prior.id,
+            baseFilename: prior.asarFilename,
+            matchedBy,
+          });
+        } else if (seenAsarBaseSha.has(baseAsarSha)) {
+          deltaResults.push({
+            ref,
+            kind: 'asar',
+            status: 'skipped',
+            reason: 'duplicate_base',
+            fromReleaseId: prior.id,
+            baseFilename: prior.asarFilename,
+            matchedBy,
+          });
+        } else {
+          seenAsarBaseSha.add(baseAsarSha);
+          const built = await runUpdatesWorker({
+            op: 'generate-delta',
+            format: 'rbd1',
+            basePath: baseAsarResolved.realTarget,
+            targetPath: realTargetAsarPath,
+            maxDeltaBytes: this.maxDeltaBytes,
+          });
+          if (built.skipped) {
+            deltaResults.push({
+              ref,
+              kind: 'asar',
+              status: 'skipped',
+              reason: 'delta_not_smaller',
+              fromReleaseId: prior.id,
+              baseFilename: prior.asarFilename,
+              matchedBy,
+              baseSize: built.baseSize,
+              targetSize: built.targetSize,
+            });
+          } else {
+            const deltaBuf = Buffer.from(
+              built.deltaBytes.buffer,
+              built.deltaBytes.byteOffset,
+              built.deltaBytes.byteLength,
+            );
+            const baseHeader = await readAsarHeaderInfo(baseAsarResolved.realTarget);
+            const deltaName = `${record.targetPlatform}-asar-${baseAsarSha.slice(0, 12)}-to-${record.asarSha256.slice(0, 12)}.rbdelta`;
+            await writePrivate(containedPath(this.deltasDir, deltaName), deltaBuf);
+            record.asarDeltas.push({
+              fromReleaseId: prior.id,
+              baseFilename: prior.asarFilename,
+              baseSha256: baseAsarSha,
+              baseSize: built.baseSize,
+              baseHeaderSha256: baseHeader.headerSha256,
+              targetSha256: record.asarSha256,
+              targetSize: built.targetSize,
+              targetHeaderSha256: record.asarHeaderSha256,
+              format: 'RBD1',
+              filename: deltaName,
+              sha256: built.deltaSha,
+              size: built.deltaSize,
+            });
+            deltaResults.push({
+              ref,
+              kind: 'asar',
+              status: 'generated',
+              fromReleaseId: prior.id,
+              baseFilename: prior.asarFilename,
+              matchedBy,
+              filename: deltaName,
+              format: 'RBD1',
+              sha256: built.deltaSha,
+              size: built.deltaSize,
+              baseSize: built.baseSize,
+              targetSize: built.targetSize,
+            });
           }
         }
       }
     }
+
+    return deltaResults;
   }
 
   async remove(platformRaw, releaseId) {
@@ -1460,6 +1768,8 @@ export class UpdatesManager {
     if (release.platform === 'android') {
       const apkUrl = `${origin}/local/updates/files/android/${encodeURIComponent(release.filename)}`;
       const deltas = (release.deltas ?? []).map(d => ({
+        ...(d.fromReleaseId ? { fromReleaseId: d.fromReleaseId } : {}),
+        ...(d.baseFilename ? { baseFilename: d.baseFilename } : {}),
         fromSha256: d.fromSha256,
         fromApkSha256: d.fromApkSha256 ?? d.fromSha256,
         baseSha256: d.baseSha256,
@@ -1528,6 +1838,8 @@ export class UpdatesManager {
       : (release.targetPlatform || (release.platform === 'macos' ? 'darwin-arm64' : release.platform === 'linux' ? 'linux-x64' : 'win32-x64'));
     const fileUrl = `${origin}/local/updates/files/${platformId}/${encodeURIComponent(release.filename)}`;
     const deltas = (release.deltas ?? []).map(d => ({
+      ...(d.fromReleaseId ? { fromReleaseId: d.fromReleaseId } : {}),
+      ...(d.baseFilename ? { baseFilename: d.baseFilename } : {}),
       baseSha256: d.baseSha256,
       baseSize: d.baseSize,
       sha256: d.sha256,
@@ -1536,6 +1848,8 @@ export class UpdatesManager {
       url: `${origin}/local/updates/files/${platformId}/${encodeURIComponent(d.filename)}`,
     }));
     const asarDeltas = (release.asarDeltas ?? []).map(a => ({
+      ...(a.fromReleaseId ? { fromReleaseId: a.fromReleaseId } : {}),
+      ...(a.baseFilename ? { baseFilename: a.baseFilename } : {}),
       baseSha256: a.baseSha256,
       baseSize: a.baseSize,
       baseHeaderSha256: a.baseHeaderSha256,
