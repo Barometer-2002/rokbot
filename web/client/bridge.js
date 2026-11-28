@@ -354,13 +354,29 @@ installComposerSuggestions({ request: gateway.request, locale, getViewingAgentId
 // The grouped settings navigation (same code as the desktop preload's settings-nav-loader.cjs).
 const settingsNavUi = globalThis.RokBotSettingsNav?.installSettingsNav?.({ document, locale });
 if (settingsNavUi && typeof MutationObserver === 'function') {
-  const navObserver = new MutationObserver(mutations => {
-    if (mutations.every(m => m.target instanceof Element
-      && (m.target.closest('.rokbot-settings-nav-host') || m.target.closest('[data-rokbot-settings-pane]')))) return;
-    settingsNavUi.sync();
+  let syncingNav = false;
+  const isOwnNavMutation = m => {
+    const target = m.target;
+    if (!target) return false;
+    if (target === document.documentElement && m.type === 'attributes' && m.attributeName === 'class') return true;
+    return typeof target.closest === 'function'
+      && Boolean(target.closest('.rokbot-settings-nav-host') || target.closest('[data-rokbot-settings-pane]'));
+  };
+  let navObserver = null;
+  const runNavSync = () => {
+    if (syncingNav) return;
+    syncingNav = true;
+    try { settingsNavUi.sync(); } finally {
+      navObserver?.takeRecords?.();
+      syncingNav = false;
+    }
+  };
+  navObserver = new MutationObserver(mutations => {
+    if (mutations.every(isOwnNavMutation)) return;
+    runNavSync();
   });
   navObserver.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-current', 'data-active', 'class'] });
-  settingsNavUi.sync();
+  runNavSync();
 }
 // Data for the desktop Bot details page (mac/clients/desktop/bot-profile.cjs).
 globalThis.RokBotBotProfile?.installBotProfile?.({

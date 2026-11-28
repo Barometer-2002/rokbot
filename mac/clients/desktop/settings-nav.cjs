@@ -466,11 +466,11 @@
   function setActive(el, active) {
     if (!el) return;
     if (active) {
-      el.setAttribute('aria-current', 'page');
-      el.setAttribute('data-active', 'true');
+      if (el.getAttribute?.('aria-current') !== 'page') el.setAttribute('aria-current', 'page');
+      if (el.getAttribute?.('data-active') !== 'true') el.setAttribute('data-active', 'true');
     } else {
-      el.removeAttribute('aria-current');
-      el.removeAttribute('data-active');
+      if (el.hasAttribute?.('aria-current')) el.removeAttribute('aria-current');
+      if (el.hasAttribute?.('data-active')) el.removeAttribute('data-active');
     }
   }
 
@@ -527,12 +527,23 @@
 
     let status = { view: 'closed', group: null, hidden: false };
     let rows = new Map();        // official nav button -> { official, row, group, key }
+    let renderedEls = [];        // ordered official nav buttons from last render()
     let virtualRows = new Map(); // virtual general-section group -> { row, group, official }
     let groups = [];             // [{ group, button, count, label, cells, virtual }]
     let detectedVirtualGroups = new Set(); // remembered across tab switches within one open dialog
     let activeVirtualGroup = null;         // 'general' | 'notifications' | 'models' | 'data' | null
     let generalOfficialBtn = null;
     const isHidden = wasHidden || (el => el.hidden === true || el.hasAttribute?.('hidden') || el.style.display === 'none');
+
+    function setRootGrouped(enabled) {
+      const cl = doc.documentElement?.classList;
+      if (!cl) return;
+      if (enabled) {
+        if (!cl.contains('rokbot-settings-grouped')) cl.add('rokbot-settings-grouped');
+      } else if (cl.contains('rokbot-settings-grouped')) {
+        cl.remove('rokbot-settings-grouped');
+      }
+    }
 
     const report = () => { try { onChange?.(status); } catch {} };
 
@@ -605,8 +616,11 @@
       }
       for (const el of sections) {
         const group = classifyGeneralSection(el);
-        if (group === activeVirtualGroup) el.removeAttribute('data-rokbot-section-hidden');
-        else el.setAttribute('data-rokbot-section-hidden', '1');
+        if (group === activeVirtualGroup) {
+          if (el.hasAttribute?.('data-rokbot-section-hidden')) el.removeAttribute('data-rokbot-section-hidden');
+        } else if (el.getAttribute?.('data-rokbot-section-hidden') !== '1') {
+          el.setAttribute('data-rokbot-section-hidden', '1');
+        }
       }
     }
 
@@ -680,6 +694,7 @@
       rows = new Map();
       virtualRows = new Map();
       groups = [];
+      const usedOfficial = new Set();
 
       for (const entry of orderedGroups) {
         const sectionEl = doc.createElement('div');
@@ -702,8 +717,9 @@
 
         // Standalone injected page (e.g. 输入建议): render as a direct single row without redundant group chrome.
         if (PAGE_LABELS[entry.group]) {
-          const official = items.find(item => entry.rows.includes(item.key))?.el || null;
+          const official = items.find(item => entry.rows.includes(item.key) && !usedOfficial.has(item.el))?.el || null;
           if (!official) continue;
+          usedOfficial.add(official);
           const row = doc.createElement('button');
           row.type = 'button';
           row.className = 'rokbot-settings-nav-list__row rokbot-settings-nav-list__row--direct';
@@ -755,8 +771,9 @@
 
         const groupCells = [];
         for (const key of entry.rows) {
-          const official = items.find(item => item.key === key)?.el;
+          const official = items.find(item => item.key === key && !usedOfficial.has(item.el))?.el;
           if (!official) continue;
+          usedOfficial.add(official);
           const row = doc.createElement('button');
           row.type = 'button';
           row.className = 'rokbot-settings-nav-list__row';
@@ -783,13 +800,14 @@
 
       // Hide the flat official buttons while keeping them mounted inside nav so React & composer-assist keep working.
       for (const item of items) {
-        item.el.hidden = true;
-        item.el.setAttribute('data-rokbot-hidden', '1');
+        if (!item.el.hidden) item.el.hidden = true;
+        if (item.el.getAttribute?.('data-rokbot-hidden') !== '1') item.el.setAttribute('data-rokbot-hidden', '1');
         if (item.el.style.display !== 'none') {
           item.el.dataset.rokbotPrevDisplay = item.el.style.display || '';
           item.el.style.display = 'none';
         }
       }
+      renderedEls = items.map(item => item.el);
       for (const group of groups) {
         if (group.virtual || group.page) continue;
         const visible = group.cells.filter(cell => !isHidden(cell.official));
@@ -868,14 +886,15 @@
           }
         }
         rows = new Map();
+        renderedEls = [];
         virtualRows = new Map();
         groups = [];
-        doc.documentElement.classList.remove('rokbot-settings-grouped');
+        setRootGrouped(false);
         if (was !== 'closed') report();
         return;
       }
 
-      doc.documentElement.classList.add('rokbot-settings-grouped');
+      setRootGrouped(true);
       const nav = officialNavOf(layout);
       const panel = panelOf(layout);
       if (!nav) return;
@@ -890,8 +909,8 @@
       scanVirtualGroups(panel, items.map(item => item.key));
 
       const signature = items.map(item => item.key).join('|') + '::' + [...detectedVirtualGroups].sort().join(',');
-      if (items.length !== rows.size
-        || [...rows.keys()].some(el => !items.some(item => item.el === el))
+      if (renderedEls.length !== items.length
+        || renderedEls.some((el, idx) => el !== items[idx].el)
         || nav.dataset.rokbotSettingsSignature !== signature) {
         nav.dataset.rokbotSettingsSignature = signature;
         render(nav, items);
@@ -948,7 +967,7 @@
       },
       destroy() {
         destroyed = true;
-        doc.documentElement.classList.remove('rokbot-settings-grouped');
+        setRootGrouped(false);
         const layout = layoutOf();
         clearSectionFilter(panelOf(layout));
         const groupNav = layout && officialNavOf(layout);
@@ -966,6 +985,7 @@
         }
         doc.getElementById(STYLE_ID)?.remove();
         rows = new Map();
+        renderedEls = [];
         virtualRows = new Map();
         groups = [];
         detectedVirtualGroups = new Set();
