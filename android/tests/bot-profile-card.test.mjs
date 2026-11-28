@@ -53,6 +53,17 @@ test('All 4 OkHttp interceptors route https://rokbot.local/bot/* via BotProfileC
   for (const marker of ['BotProfileCardBridge', '/bot/profile', '/bot/action']) {
     assert.ok(dex.includes(Buffer.from(marker)), `classes2.dex contains ${marker}`);
   }
+  for (const removed of ['formatConnectionDetail', 'isHealthySnapshot', 'hasActiveTunnelSnapshot']) {
+    assert.ok(!dex.includes(Buffer.from(removed)), `classes2.dex does not contain removed ${removed}`);
+  }
+
+  const bridgeSrc = fs.readFileSync(path.join(SRC, 'BotProfileCardBridge.java'), 'utf8');
+  assert.ok(!bridgeSrc.includes('ACTION_CONNECTION'), 'BotProfileCardBridge removed ACTION_CONNECTION');
+  assert.ok(!bridgeSrc.includes('连接与配对'), 'BotProfileCardBridge removed 连接与配对 row');
+
+  const tailcatSrc = fs.readFileSync(path.join(SRC, 'TailcatManager.java'), 'utf8');
+  assert.ok(!tailcatSrc.includes('isHealthySnapshot'), 'TailcatManager reverted isHealthySnapshot');
+  assert.ok(!tailcatSrc.includes('hasActiveTunnelSnapshot'), 'TailcatManager reverted hasActiveTunnelSnapshot');
 
   const manifest = JSON.parse(fs.readFileSync(path.join(NATIVE_ROOT, 'recipes/manifest.json'), 'utf8'));
   const dexSha = crypto.createHash('sha256').update(dex).digest('hex');
@@ -181,7 +192,6 @@ for (const { label, xapk } of OFFICIAL_XAPKS) {
         header: '模型与状态',
         rows: [
           { key: 'model', label: '模型', detail: 'Claude Opus 4.5 · 高', action: 'model' },
-          { key: 'connection', label: '连接与配对', detail: '已连接 · 已配对 · 直连 · RokBot Host', action: 'connection' },
           { key: 'usage', label: '用量', detail: '今日 1.23 万 tokens · 18 次请求', action: 'usage' },
         ],
       };
@@ -270,7 +280,7 @@ for (const { label, xapk } of OFFICIAL_XAPKS) {
       assert.deepEqual(hookStates[1].deps, ['', '']);
       assert.equal(fetchCalls.length, 0);
 
-      // 3. Valid Bot -> triggers GET /bot/profile, updates state, renders InsetGroup + 3 rows
+      // 3. Valid Bot -> triggers GET /bot/profile, updates state, renders InsetGroup + 2 rows
       assert.equal(render({ agent: { id: 'bot-1', name: 'Coder Bot', isGroup: false } }), null);
       assert.deepEqual(hookStates.map(h => h.kind), ['useState', 'useEffect']);
       assert.deepEqual(hookStates[1].deps, ['bot-1', 'Coder Bot']);
@@ -297,12 +307,11 @@ for (const { label, xapk } of OFFICIAL_XAPKS) {
       assert.equal(tree.$$type, 'jsxs');
       assert.equal(tree.type, InsetGroup);
       assert.equal(tree.props.header, '模型与状态');
-      assert.equal(tree.props.children.length, 3);
+      assert.equal(tree.props.children.length, 2);
       assert.deepEqual(
         tree.props.children.map(c => [c.key, c.props.label, c.props.detail, c.props.detailNumberOfLines]),
         [
           ['model', '模型', 'Claude Opus 4.5 · 高', 2],
-          ['connection', '连接与配对', '已连接 · 已配对 · 直连 · RokBot Host', 2],
           ['usage', '用量', '今日 1.23 万 tokens · 18 次请求', 2],
         ]
       );
@@ -313,12 +322,11 @@ for (const { label, xapk } of OFFICIAL_XAPKS) {
         child.props.onPress();
       }
       const actionPosts = fetchCalls.slice(beforeActionCount);
-      assert.equal(actionPosts.length, 3);
+      assert.equal(actionPosts.length, 2);
       assert.deepEqual(
         actionPosts.map(c => ({ url: c.url, method: c.opts.method, body: JSON.parse(c.opts.body) })),
         [
           { url: 'https://rokbot.local/bot/action', method: 'POST', body: { action: 'model', agentId: 'bot-1', agentName: 'Coder Bot' } },
-          { url: 'https://rokbot.local/bot/action', method: 'POST', body: { action: 'connection', agentId: 'bot-1', agentName: 'Coder Bot' } },
           { url: 'https://rokbot.local/bot/action', method: 'POST', body: { action: 'usage', agentId: 'bot-1', agentName: 'Coder Bot' } },
         ]
       );
@@ -330,7 +338,7 @@ for (const { label, xapk } of OFFICIAL_XAPKS) {
       pendingResponses[1](nextProfileResponse);
       assert.equal(stateSetterCalls.length, setterCountBeforeLateResolve, 'cancelled guard prevents late setData');
       appStateListeners[0]('active');
-      assert.equal(fetchCalls.length, beforeActionCount + 3, 'cancelled guard stops subsequent fetches');
+      assert.equal(fetchCalls.length, beforeActionCount + 2, 'cancelled guard stops subsequent fetches');
     }
   );
 }
@@ -495,7 +503,7 @@ final class Mini {
 }`,
 };
 
-test('BotProfileCardBridge JVM unit tests: default/dedicated model, 403/404 fallbacks, connection, actions, group guard', (t) => {
+test('BotProfileCardBridge JVM unit tests: default/dedicated model, 403/404 fallbacks, 2-row payload, actions, group guard', (t) => {
   const sdkRoot = [process.env.ANDROID_HOME, path.join(os.homedir(), 'Library/Android/sdk'), '/Users/lianqishi/Library/Android/sdk']
     .find(dir => dir && fs.existsSync(path.join(dir, 'platforms/android-36/android.jar')));
   const javac = ['javac', '/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/javac']
@@ -589,35 +597,25 @@ public class BotProfileCardHarness {
     eq(BotProfileCardBridge.formatUsageDetail(null, 404, true), "今日用量暂不可用（需升级 Host）", "usage 404 zh");
     eq(BotProfileCardBridge.formatUsageDetail(null, 404, false), "Today's usage unavailable (update Host)", "usage 404 en");
 
-    // 5. Connection formatting (direct / relay / Tailcat / unpaired) & no-DNS classification
-    eq(BotProfileCardBridge.formatConnectionDetail(true, false, true, false, "direct", "RokBot Host", true),
-       "已连接 · 已配对 · 直连 · RokBot Host", "direct zh");
-    eq(BotProfileCardBridge.formatConnectionDetail(true, false, true, false, "relay", "Studio Mac", false),
-       "Connected · Paired · Relay · Studio Mac", "relay en");
-    eq(BotProfileCardBridge.formatConnectionDetail(true, true, false, false, "unknown", "Home Box", true),
-       "等待重连 · 已配对 · Tailcat · Home Box", "tailcat reconnecting zh");
-    eq(BotProfileCardBridge.formatConnectionDetail(false, false, false, false, "unknown", "Home Box", true),
-       "未配对", "unpaired zh");
-    eq(BotProfileCardBridge.classifyHttpRouteNoDns("http://192.168.1.12:3000"), "direct", "LAN IP direct");
-    eq(BotProfileCardBridge.classifyHttpRouteNoDns("http://100.64.1.2:3000"), "direct", "CGNAT direct");
-    eq(BotProfileCardBridge.classifyHttpRouteNoDns("http://myhost.local:3000"), "direct", ".local direct");
-    eq(BotProfileCardBridge.classifyHttpRouteNoDns("https://bot.example.com"), "relay", "public domain relay");
-
-    // 6. Action parsing & routing
+    // 5. Action parsing & routing (connection removed)
     BotProfileCardBridge.ActionRequest req = BotProfileCardBridge.parseActionRequest(
       "{\\"action\\":\\"usage\\",\\"agentId\\":\\"bot-opus\\",\\"agentName\\":\\"Opus\\"}".getBytes(StandardCharsets.UTF_8));
     eq(req.action, "usage", "parsed action");
     eq(req.agentId, "bot-opus", "parsed agentId");
     eq(BotProfileCardBridge.resolveActionTarget("model"), "ModelsActivity", "route model");
-    eq(BotProfileCardBridge.resolveActionTarget("connection"), "PairingActivity", "route connection");
+    eq(BotProfileCardBridge.resolveActionTarget("connection"), null, "reject removed connection action");
     eq(BotProfileCardBridge.resolveActionTarget("usage"), "UsageActivity", "route usage");
     eq(BotProfileCardBridge.resolveActionTarget("unknown"), null, "reject unknown action");
+    BotProfileCardBridge.BridgeResponse connAct = BotProfileCardBridge.handleHttpRequest(
+      null, "POST", "/bot/action", "https://rokbot.local/bot/action",
+      "{\\"action\\":\\"connection\\"}".getBytes(StandardCharsets.UTF_8));
+    eq(connAct.statusCode, 400, "connection action returns 400");
     BotProfileCardBridge.BridgeResponse badAct = BotProfileCardBridge.handleHttpRequest(
       null, "POST", "/bot/action", "https://rokbot.local/bot/action",
       "{\\"action\\":\\"bad\\"}".getBytes(StandardCharsets.UTF_8));
     eq(badAct.statusCode, 400, "bad action returns 400");
 
-    // 7. Group / empty agentId fallback
+    // 6. Group / empty agentId fallback
     BotProfileCardBridge.BridgeResponse groupRes = BotProfileCardBridge.handleHttpRequest(
       null, "GET", "/bot/profile", "https://rokbot.local/bot/profile?agentId=grp-1&isGroup=1", null);
     eq(groupRes.statusCode, 200, "group status 200");
@@ -626,14 +624,24 @@ public class BotProfileCardHarness {
       null, "GET", "/bot/profile", "https://rokbot.local/bot/profile?agentId=", null);
     eq(new JSONObject(emptyRes.jsonBody).optBoolean("ok", true), false, "empty agentId returns ok=false");
 
-    // 8. Payload structure
-    JSONObject payload = BotProfileCardBridge.buildProfilePayload("m", "c", "u", true);
-    eq(payload.optString("header"), "模型与状态", "payload header");
+    // 7. Payload structure (2 rows: model + usage)
+    JSONObject payload = BotProfileCardBridge.buildProfilePayload("m", "u", true);
+    eq(payload.optString("header"), "模型与状态", "payload header zh");
     JSONArray rows = payload.optJSONArray("rows");
-    eq(rows.length(), 3, "payload has 3 rows");
+    eq(rows.length(), 2, "payload has 2 rows");
+    eq(rows.optJSONObject(0).optString("key"), "model", "row 0 key");
+    eq(rows.optJSONObject(0).optString("label"), "模型", "row 0 label");
     eq(rows.optJSONObject(0).optString("action"), "model", "row 0 action");
-    eq(rows.optJSONObject(1).optString("action"), "connection", "row 1 action");
-    eq(rows.optJSONObject(2).optString("action"), "usage", "row 2 action");
+    eq(rows.optJSONObject(1).optString("key"), "usage", "row 1 key");
+    eq(rows.optJSONObject(1).optString("label"), "用量", "row 1 label");
+    eq(rows.optJSONObject(1).optString("action"), "usage", "row 1 action");
+
+    JSONObject payloadEn = BotProfileCardBridge.buildProfilePayload("m", "u", false);
+    eq(payloadEn.optString("header"), "Model & Status", "payload header en");
+    JSONArray rowsEn = payloadEn.optJSONArray("rows");
+    eq(rowsEn.length(), 2, "en payload has 2 rows");
+    eq(rowsEn.optJSONObject(0).optString("label"), "Model", "en row 0 label");
+    eq(rowsEn.optJSONObject(1).optString("label"), "Usage", "en row 1 label");
 
     System.out.println("BOT_PROFILE_CARD_JVM_OK");
   }

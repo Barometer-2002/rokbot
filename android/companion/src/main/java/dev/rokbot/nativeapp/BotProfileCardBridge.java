@@ -9,16 +9,11 @@ import android.os.Looper;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.net.InetAddress;
-import java.net.URI;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -35,7 +30,6 @@ public final class BotProfileCardBridge {
     static final int MAX_ACTION_BYTES = 8192;
 
     static final String ACTION_MODEL = "model";
-    static final String ACTION_CONNECTION = "connection";
     static final String ACTION_USAGE = "usage";
 
     private static final long MODEL_CACHE_TTL_MS = 10_000L;
@@ -114,11 +108,9 @@ public final class BotProfileCardBridge {
             paired = context != null && Storage.isPaired(context);
         } catch (Throwable ignored) {}
 
-        String connectionDetail = buildConnectionDetailLocal(context, paired, zh);
-
         if (!paired) {
             String notPaired = zh ? "未配对" : "Not paired";
-            JSONObject payload = buildProfilePayload(notPaired, connectionDetail, notPaired, zh);
+            JSONObject payload = buildProfilePayload(notPaired, notPaired, zh);
             return new BridgeResponse(200, payload.toString());
         }
 
@@ -161,7 +153,7 @@ public final class BotProfileCardBridge {
 
         String modelDetail = formatModelDetail(modelConfig, agentId, modelErr, zh);
         String usageDetail = formatUsageDetail(usageHolder[0], usageErr[0], zh);
-        JSONObject payload = buildProfilePayload(modelDetail, connectionDetail, usageDetail, zh);
+        JSONObject payload = buildProfilePayload(modelDetail, usageDetail, zh);
         return new BridgeResponse(200, payload.toString());
     }
 
@@ -189,35 +181,6 @@ public final class BotProfileCardBridge {
             }
         }
         return fresh;
-    }
-
-    private static String buildConnectionDetailLocal(Context context, boolean paired, boolean zh) {
-        if (!paired || context == null) {
-            return formatConnectionDetail(false, false, false, false, "unknown", "RokBot Host", zh);
-        }
-        boolean tailcat = false;
-        String gatewayUrl = "";
-        String hostName = null;
-        try { tailcat = Storage.isTailcatEnabled(context); } catch (Throwable ignored) {}
-        try { gatewayUrl = Storage.getGatewayUrl(context); } catch (Throwable ignored) {}
-        try { hostName = HostProfile.hostName(context); } catch (Throwable ignored) {}
-
-        boolean connected;
-        boolean connecting = false;
-        String transportPath;
-        if (tailcat) {
-            TailcatManager tm = TailcatManager.get();
-            boolean hasTunnel = tm.hasActiveTunnelSnapshot();
-            connected = tm.isHealthySnapshot();
-            connecting = hasTunnel && !connected;
-            transportPath = tm.getTransportPath(context);
-        } else {
-            String token = null;
-            try { token = Storage.getToken(context); } catch (Throwable ignored) {}
-            connected = token != null && !token.isEmpty();
-            transportPath = classifyHttpRouteNoDns(gatewayUrl);
-        }
-        return formatConnectionDetail(true, tailcat, connected, connecting, transportPath, hostName, zh);
     }
 
     private static BridgeResponse handleAction(Context context, byte[] bodyBytes) {
@@ -251,10 +214,6 @@ public final class BotProfileCardBridge {
                     intent = new Intent(launcher, ModelsActivity.class);
                     if (!req.agentId.isEmpty()) intent.putExtra(ModelsActivity.EXTRA_AGENT_ID, req.agentId);
                     if (!req.agentName.isEmpty()) intent.putExtra(ModelsActivity.EXTRA_AGENT_NAME, req.agentName);
-                } else if (ACTION_CONNECTION.equals(req.action)) {
-                    intent = new Intent(launcher, PairingActivity.class);
-                    intent.putExtra(PairingActivity.EXTRA_SHOW_SETTINGS, true);
-                    intent.putExtra(PairingActivity.EXTRA_FROM_RN_MODAL, true);
                 } else if (ACTION_USAGE.equals(req.action)) {
                     intent = new Intent(launcher, UsageActivity.class);
                     intent.putExtra(UsageActivity.EXTRA_RANGE, "today");
@@ -319,7 +278,6 @@ public final class BotProfileCardBridge {
 
     static String resolveActionTarget(String action) {
         if (ACTION_MODEL.equals(action)) return "ModelsActivity";
-        if (ACTION_CONNECTION.equals(action)) return "PairingActivity";
         if (ACTION_USAGE.equals(action)) return "UsageActivity";
         return null;
     }
@@ -410,97 +368,6 @@ public final class BotProfileCardBridge {
         }
     }
 
-    static String formatConnectionDetail(
-            boolean paired,
-            boolean tailcat,
-            boolean connected,
-            boolean connecting,
-            String transportPath,
-            String hostName,
-            boolean zh) {
-        if (!paired) {
-            return zh ? "未配对" : "Not paired";
-        }
-        List<String> parts = new ArrayList<>(4);
-        if (connected) {
-            parts.add(zh ? "已连接" : "Connected");
-        } else if (connecting) {
-            parts.add(zh ? "连接中" : "Connecting");
-        } else {
-            parts.add(zh ? "等待重连" : "Reconnecting");
-        }
-        parts.add(zh ? "已配对" : "Paired");
-
-        String routeLabel = formatTransportLabel(tailcat, transportPath, zh);
-        if (!routeLabel.isEmpty()) {
-            parts.add(routeLabel);
-        }
-
-        String host = trimToEmpty(hostName);
-        parts.add(host.isEmpty() ? "RokBot Host" : host);
-        return String.join(" · ", parts);
-    }
-
-    private static String formatTransportLabel(boolean tailcat, String transportPath, boolean zh) {
-        if ("direct".equals(transportPath)) {
-            return zh ? "直连" : "Direct";
-        }
-        if ("relay".equals(transportPath)) {
-            return zh ? "中继" : "Relay";
-        }
-        if (tailcat) {
-            return "Tailcat";
-        }
-        return "";
-    }
-
-    /**
-     * Classifies an HTTP(S) Host URL as {@code direct}, {@code relay}, or {@code unknown} without
-     * performing DNS lookups so the connection row renders instantaneously on-device.
-     */
-    static String classifyHttpRouteNoDns(String rawUrl) {
-        if (rawUrl == null || rawUrl.trim().isEmpty()) return "unknown";
-        String host;
-        try {
-            URI uri = new URI(rawUrl.trim());
-            host = uri.getHost();
-        } catch (Throwable t) {
-            return "unknown";
-        }
-        if (host == null || host.isEmpty()) return "unknown";
-        String h = host.toLowerCase(Locale.ROOT);
-        if (h.startsWith("[") && h.endsWith("]") && h.length() > 2) {
-            h = h.substring(1, h.length() - 1);
-        }
-        if (h.equals("localhost") || h.endsWith(".local") || h.endsWith(".lan") || h.endsWith(".home.arpa")) {
-            return "direct";
-        }
-        boolean v4 = h.matches("\\d{1,3}(\\.\\d{1,3}){3}");
-        boolean v6 = h.indexOf(':') >= 0 && h.matches("[0-9a-f:.%a-z]+");
-        if (v4 || v6) {
-            try {
-                InetAddress addr = InetAddress.getByName(h);
-                return isPrivateAddress(addr) ? "direct" : "relay";
-            } catch (Throwable t) {
-                return "unknown";
-            }
-        }
-        return "relay";
-    }
-
-    private static boolean isPrivateAddress(InetAddress a) {
-        if (a.isLoopbackAddress() || a.isSiteLocalAddress() || a.isLinkLocalAddress() || a.isAnyLocalAddress()) {
-            return true;
-        }
-        byte[] b = a.getAddress();
-        if (b.length == 4) {
-            int b0 = b[0] & 0xff;
-            int b1 = b[1] & 0xff;
-            return b0 == 100 && b1 >= 64 && b1 <= 127;
-        }
-        return b.length == 16 && (b[0] & 0xfe) == 0xfc;
-    }
-
     static String formatUsageDetail(JSONObject usageJson, int errorStatusCode, boolean zh) {
         if (errorStatusCode == 404) {
             return zh ? "今日用量暂不可用（需升级 Host）" : "Today's usage unavailable (update Host)";
@@ -526,7 +393,6 @@ public final class BotProfileCardBridge {
 
     static JSONObject buildProfilePayload(
             String modelDetail,
-            String connectionDetail,
             String usageDetail,
             boolean zh) {
         JSONObject root = new JSONObject();
@@ -535,7 +401,6 @@ public final class BotProfileCardBridge {
             root.put("header", zh ? "模型与状态" : "Model & Status");
             JSONArray rows = new JSONArray();
             rows.put(buildRow(ACTION_MODEL, zh ? "模型" : "Model", modelDetail, ACTION_MODEL));
-            rows.put(buildRow(ACTION_CONNECTION, zh ? "连接与配对" : "Connection & Pairing", connectionDetail, ACTION_CONNECTION));
             rows.put(buildRow(ACTION_USAGE, zh ? "用量" : "Usage", usageDetail, ACTION_USAGE));
             root.put("rows", rows);
         } catch (Throwable ignored) {}
