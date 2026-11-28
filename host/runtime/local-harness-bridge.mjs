@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { withLocalLibraryRunner } from './host-library-files.mjs';
 import { captureGroupSend, installLocalGroupTurns, isLocalGroupRoom } from './local-group-turns.mjs';
 import { BackgroundRecovery, pendingWakeFilePath, resolveBackgroundRecoveryConfig } from './background-recovery.mjs';
@@ -249,6 +249,22 @@ function isPathInside(root, path) {
  * of the saved copy. The attachments extension's `ingest` is `(agentDir, sourcePath)` and only reads
  * the Host filesystem, so bind the agent dir and fetch box files (e.g. /workspace/...) from the box.
  */
+/**
+ * Saves Bot images (GenerateImage results, Computer/Screenshot captures) under the agent assets on the Host.
+ * GenerateImage reads `absolutePath`; Computer/Screenshot report the capture by `fileUrl` and mark it as
+ * stored off the box, so the model attaches that Host file with SendToUser instead of looking for it on the box.
+ */
+export function createAgentImagePersister(agentDir) {
+  return async (bytes, mimeType = 'image/png') => {
+    const ext = mimeType === 'image/jpeg' ? 'jpg' : mimeType === 'image/webp' ? 'webp' : mimeType === 'image/gif' ? 'gif' : 'png';
+    const assetsDir = join(agentDir, 'assets');
+    mkdirSync(assetsDir, { recursive: true, mode: 0o700 });
+    const absolutePath = join(assetsDir, `generated-${Date.now()}.${ext}`);
+    writeFileSync(absolutePath, bytes, { mode: 0o600 });
+    return { absolutePath, fileUrl: pathToFileURL(absolutePath).href, storedOffBox: true };
+  };
+}
+
 export function createAttachmentIngest({ library, attachmentsExt, remoteBox, agentId, agentDir, timeoutMs = BOX_ATTACHMENT_TIMEOUT_MS } = {}) {
   if (typeof attachmentsExt?.ingest !== 'function') return undefined;
   return async function ingestAttachment(sourcePath) {
@@ -767,14 +783,8 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
     }
   };
 
-  const persistImage = async (bytes, mimeType = 'image/png') => {
-    const ext = mimeType === 'image/jpeg' ? 'jpg' : mimeType === 'image/webp' ? 'webp' : mimeType === 'image/gif' ? 'gif' : 'png';
-    const assetsDir = join(agentDir, 'assets');
-    mkdirSync(assetsDir, { recursive: true, mode: 0o700 });
-    const absolutePath = join(assetsDir, `generated-${Date.now()}.${ext}`);
-    writeFileSync(absolutePath, bytes, { mode: 0o600 });
-    return { absolutePath };
-  };
+  const persistImage = createAgentImagePersister(agentDir);
+
 
   const generateImageService = attachmentsExt?.createGenerateImageService?.({
     persistImage,
