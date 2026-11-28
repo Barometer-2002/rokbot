@@ -73,7 +73,7 @@ plist 里的环境变量：
 | --- | --- | --- |
 | `TAILCAT_DIR` | `$HOME/rokbot-tailcat` | 运行时目录，`state/`、`bin/`、`logs/` 都在其下 |
 | `TAILCAT_TARGET` | `127.0.0.1:18080` | 转发目标，即本机 Host |
-| `TAILCAT_PORT` | `8000` | forward 模式本地监听端口 |
+| `TAILCAT_PORT` | `8000` | serve 模式 Tailcat 虚拟隧道端口（位于加密隧道 netstack 内，不在宿主机 `127.0.0.1:8000` 监听 TCP；转发目标由 `TAILCAT_TARGET` 指定） |
 | `TAILCAT_STATE`（仅测试模板） | `test/state` | 相对 `TAILCAT_DIR` 的 state 子目录 |
 | `TAILCAT_BINARY`（可选） | `$TAILCAT_DIR/bin/rokbot-tailcat` | helper 路径 |
 
@@ -123,6 +123,10 @@ ROKBOT_ADMIN_PASSWORD_FILE=~/.rokbot-admin-password ./rollback.sh
 
 ## 测试与诊断（可选）
 
+- **排查「宿主机 `127.0.0.1:8000` 不通」**：`serve` 模式下 `TAILCAT_PORT`（`8000`）仅监听在 Tailcat 加密隧道内的虚拟 netstack 上，**不会**绑定宿主机的 `127.0.0.1:8000`，因此 `nc -z 127.0.0.1 8000` 返回 closed 属正常预期。确认链路是否健康请检查：
+  1. 本机 Host 目标端口是否可达：`curl -fsS http://127.0.0.1:18080/health`；
+  2. `state/status.json` 中 `state === "ready"` 且 `listening === true`；
+  3. 用 `probe.py` 走真实 Tailcat 虚拟端口端到端探测：`python3 "$TAILCAT_DIR/probe.py" "$TAILCAT_DIR/bin/rokbot-tailcat" "$TAILCAT_DIR/state/link" 20`。
 - `tools/install-test-job.sh`：用独立 Label `dev.rokbot.tailcat-test` 和 `test/state` 起一个测试任务，验证 `runner.mjs` + 模板在本机能跑，然后自动卸载。**正式节点在跑时不要用**（同机只能有一个本机 tailcat 节点）。
 - `tools/stun-eim.mjs` / `tools/explain-nat.sh`：STUN 映射端口一致性检测（EIM vs symmetric NAT）。
 - `tools/filter.py`：从 helper 输出流中抽取 link 到文件（建议 `umask 077`）。

@@ -77,15 +77,45 @@ test('provider errors and timeouts are told apart', async () => {
   assert.match(timedOut.reply.error.error, /超时/);
 });
 
-test('an image model that takes no aspect ratio is retried without one', async () => {
-  const media = fakeMedia({ generate: (kind, input) => {
-    if (input.aspectRatio) throw new HttpError(400, 'This model does not accept aspect_ratio; configure its size parameter');
-    return { outputs: [{ bytes: Buffer.from(PNG_B64, 'base64'), mimeType: 'image/png' }] };
-  } });
-  const { reply } = await new AvatarImage({ media }).generate(request);
-  assert.equal(reply.success.imageData, PNG_B64);
-  assert.deepEqual(media.calls.filter(call => call[0] === 'generate').map(call => call[2]),
-    [{ prompt: PROMPT, aspectRatio: '1:1' }, { prompt: PROMPT }]);
+test('an image model that takes no aspect ratio or uses configured size is retried without aspectRatio', async () => {
+  for (const msg of [
+    'This model does not accept aspect_ratio; configure its size parameter',
+    'OpenAI Images uses the configured size parameter',
+  ]) {
+    const media = fakeMedia({ generate: (kind, input) => {
+      if (input.aspectRatio) throw new HttpError(400, msg);
+      return { outputs: [{ bytes: Buffer.from(PNG_B64, 'base64'), mimeType: 'image/png' }] };
+    } });
+    const { reply } = await new AvatarImage({ media }).generate(request);
+    assert.equal(reply.success.imageData, PNG_B64);
+    assert.deepEqual(media.calls.filter(call => call[0] === 'generate').map(call => call[2]),
+      [{ prompt: PROMPT, aspectRatio: '1:1' }, { prompt: PROMPT }]);
+  }
+});
+
+test('AvatarImage.route returns HTTP 200 with x-rokbot-avatar-failure and logs reason without leaking prompt', async t => {
+  const logs = [];
+  const log = { warn: msg => logs.push(['warn', msg]), info: msg => logs.push(['info', msg]) };
+  const failingMedia = fakeMedia({ generate: () => { throw new HttpError(502, 'Image upstream 504 (job abc)'); } });
+  const handler = new AvatarImage({ media: failingMedia, log });
+  const baseUrl = await listen(t, (req, res) => handler.route(req, res));
+
+  const badJson = await fetch(baseUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{bad' });
+  assert.equal(badJson.status, 200);
+  assert.equal(badJson.headers.get('x-rokbot-avatar-failure'), 'invalid');
+  assert.match((await badJson.json()).error.error, /请填写头像描述/);
+
+  const upstreamErr = await fetch(baseUrl, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ...request, description: 'SECRET_PROMPT_DO_NOT_LOG' }),
+  });
+  assert.equal(upstreamErr.status, 200);
+  assert.equal(upstreamErr.headers.get('x-rokbot-avatar-failure'), 'provider');
+  assert.match((await upstreamErr.json()).error.error, /Image upstream 504/);
+  assert.ok(logs.some(([lvl, msg]) => lvl === 'warn' && /generation failed \(invalid:/.test(msg)));
+  assert.ok(logs.some(([lvl, msg]) => lvl === 'warn' && /generation failed \(provider: Image upstream 504\)/.test(msg)));
+  assert.ok(logs.every(([, msg]) => !msg.includes('SECRET_PROMPT_DO_NOT_LOG')));
 });
 
 test('desktop / Web send the bare subject; the Host wraps it in its avatar prompt', async () => {
@@ -175,4 +205,48 @@ test('self-host server: without an image model the avatar page gets a readable r
   assert.equal(response.headers.get('x-rokbot-avatar-failure'), 'not-configured');
   const reply = await response.json();
   assert.match(reply.error.error, /未配置图像生成服务/);
+});
+
+test('mobileAppIntentRpc: ListGrokBotAgents sets viewerIsOwner and UpdateGrokBotAgent saves/clears Bot avatar', async () => {
+  const { mobileAppIntentRpc } = await import('../server/mobile-app-intents.mjs');
+  const calls = [];
+  const row = {
+    id: 'agent-1', name: 'Bot One', description: 'Helper', title: 'Assistant',
+    avatarShape: 'circle', avatarColor: 'blue', avatarVersion: 1, createdAtMs: 100, updatedAtMs: 200, role: 'assistant',
+  };
+  const hostCall = async (method, payload) => {
+    calls.push([method, payload]);
+    if (method === 'listAgents') return [row];
+    if (method === 'updateAgent') {
+      Object.assign(row, payload.profile);
+      return row;
+    }
+    if (method === 'setAgentAvatarBytes') {
+      row.avatarVersion += 1;
+      row.avatarUrl = payload.pngBase64 ? `/avatars/${row.id}?v=${row.avatarVersion}` : null;
+      return { ok: true };
+    }
+    throw new Error(`Unexpected hostCall ${method}`);
+  };
+
+  const listed = await mobileAppIntentRpc(hostCall, 'ListGrokBotAgents', {});
+  assert.equal(listed.agents.length, 1);
+  assert.equal(listed.agents[0].viewerIsOwner, true);
+
+  const saved = await mobileAppIntentRpc(hostCall, 'UpdateGrokBotAgent', {
+    id: 'agent-1',
+    name: 'Bot Updated',
+    avatarDataUrl: `data:image/png;base64,${PNG_B64}`,
+  });
+  assert.equal(saved.agent.name, 'Bot Updated');
+  assert.equal(saved.agent.avatarVersion, 2);
+  assert.equal(saved.agent.avatarUrl, '/avatars/agent-1?v=2');
+  assert.deepEqual(calls.find(c => c[0] === 'setAgentAvatarBytes'), ['setAgentAvatarBytes', { id: 'agent-1', pngBase64: PNG_B64 }]);
+
+  const cleared = await mobileAppIntentRpc(hostCall, 'UpdateGrokBotAgent', {
+    id: 'agent-1',
+    clearAvatar: {},
+  });
+  assert.equal(cleared.agent.avatarVersion, 3);
+  assert.deepEqual(calls.filter(c => c[0] === 'setAgentAvatarBytes').at(-1), ['setAgentAvatarBytes', { id: 'agent-1', pngBase64: null }]);
 });

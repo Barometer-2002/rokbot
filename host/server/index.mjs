@@ -1052,7 +1052,7 @@ export async function createSelfHostServer(options = {}) {
       check(request.method === 'POST' && mobileAppIntentMethods.has(intentMethod), 404, 'App Intent method not found');
       limiter.check(`app-intents:${found.id}`, 120);
       return sendJson(response, 200, await mobileAppIntentRpc(internalHostClient(hostUrl, internalToken), intentMethod,
-        await jsonBody(request, 512 * 1024, { allowEmpty: true })));
+        await jsonBody(request, intentMethod === 'UpdateGrokBotAgent' ? 4 * 1024 * 1024 : 512 * 1024, { allowEmpty: true })));
     }
     if (localPreferenceRpcPaths.has(path)) {
       // The 1.26 mobile app checks team and cloud-agent review preferences before it shows the

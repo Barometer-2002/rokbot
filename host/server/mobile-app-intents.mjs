@@ -1,7 +1,8 @@
+import { validateAvatar } from './avatar.mjs';
 import { check } from './security.mjs';
 
 export const mobileAppIntentMethods = new Set([
-  'ListGrokBotAgents', 'SendGrokBotUserMessage', 'GetGrokBotSendStatus',
+  'ListGrokBotAgents', 'SendGrokBotUserMessage', 'GetGrokBotSendStatus', 'UpdateGrokBotAgent',
 ]);
 
 const statusName = value => `GROK_BOT_SEND_STATUS_${value}`;
@@ -24,6 +25,7 @@ function listAgent(row) {
     ...(row.avatarUrl ? { avatarUrl: row.avatarUrl } : {}),
     ...(row.avatarVersion ? { avatarVersion: row.avatarVersion } : {}),
     createdAtMs: String(row.createdAtMs ?? 0), updatedAtMs: String(row.updatedAtMs ?? 0),
+    viewerIsOwner: true,
     // Native AppEntityQuery filters on this transport discriminator. Execution
     // still uses the local Host; no Temporal workflow is created.
     harness: 'temporal', role: string(row.role),
@@ -75,6 +77,32 @@ export async function mobileAppIntentRpc(hostCall, method, args) {
     const rows = await hostCall('listAgents', {});
     check(Array.isArray(rows), 502, 'Invalid Host Bot list');
     return { agents: rows.filter(visible).map(listAgent), slackConnections: [] };
+  }
+  if (method === 'UpdateGrokBotAgent') {
+    const id = typeof args?.id === 'string' ? args.id.trim() : '';
+    check(id.length > 0 && id.length <= 256, 400, 'Invalid Bot ID');
+    const rows = await hostCall('listAgents', {});
+    check(Array.isArray(rows), 502, 'Invalid Host Bot list');
+    check(rows.some(row => visible(row) && row.id === id), 404, 'Bot not found');
+    const profile = {};
+    for (const field of ['name', 'description', 'title', 'avatarShape', 'avatarColor']) {
+      if (typeof args[field] === 'string') profile[field] = args[field];
+    }
+    if (Object.keys(profile).length > 0) {
+      await hostCall('updateAgent', { id, profile });
+    }
+    if (typeof args.avatarDataUrl === 'string' && args.avatarDataUrl.length > 0) {
+      const validUrl = validateAvatar(args.avatarDataUrl);
+      const comma = validUrl.indexOf(',');
+      await hostCall('setAgentAvatarBytes', { id, pngBase64: validUrl.slice(comma + 1) });
+    } else if (args.clearAvatar !== undefined && args.clearAvatar !== null) {
+      await hostCall('setAgentAvatarBytes', { id, pngBase64: null });
+    }
+    const updatedRows = await hostCall('listAgents', {});
+    check(Array.isArray(updatedRows), 502, 'Invalid Host Bot list');
+    const updated = updatedRows.find(row => row && row.id === id);
+    check(updated, 404, 'Bot not found');
+    return { agent: listAgent(updated) };
   }
   const identity = messageIdentity(args);
   if (method === 'GetGrokBotSendStatus')

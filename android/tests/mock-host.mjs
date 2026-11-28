@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { usageExport, usageReport, UsageReportError } from '../../host/runtime/usage-report.mjs';
 import { DEMO_NAMES, writeDemoLedger } from '../../host/tests/fixtures/usage-demo.mjs';
 
@@ -161,6 +162,11 @@ export class MockHostServer {
     // capture the loading shimmer on an emulator.
     this.suggestionsDelayMs = Number(options.suggestionsDelayMs) || 0;
     this.completionDelayMs = Number(options.completionDelayMs) || 0;
+    this.avatarGenerateDelayMs = Number(options.avatarGenerateDelayMs) || 0;
+    this.avatarGenerateError = options.avatarGenerateError || null;
+    this.avatarGenerateRequests = [];
+    this.avatarSaveRequests = [];
+    this.agentAvatarBytes = new Map();
     this.completionRequests = [];
     // /local/suggestions: every request body (agentId / requestId / prefetch), and the Host-side
     // cache filled by prefetch: true (agentId:historyId:lang -> aiSuggestions).
@@ -228,6 +234,9 @@ export class MockHostServer {
     // Request logs for testing assertions
     this.requestLogs = [];
     this.openedAgentIds = [];
+    this.avatarGenerateRequests = [];
+    this.avatarSaveRequests = [];
+    this.agentAvatarBytes.clear();
 
     // Pre-populate default bots
     this.agents = this._defaultAgents();
@@ -568,6 +577,9 @@ export class MockHostServer {
     this.rateLimits.clear();
     this.requestLogs = [];
     this.openedAgentIds = [];
+    this.avatarGenerateRequests = [];
+    this.avatarSaveRequests = [];
+    this.agentAvatarBytes.clear();
     this.hostSettings = this._defaultHostSettings();
     this.agents = this._defaultAgents();
     this.connectors = this._defaultConnectors();
@@ -2382,6 +2394,110 @@ export class MockHostServer {
       return this._json(res, 200, serialized);
     }
 
+    // Generate Bot Avatar: POST /local/avatar/generate (and direct RPC /aiserver.v1.AiService/RunGenerateImage)
+    if ((pathname === '/local/avatar/generate' || pathname === '/aiserver.v1.AiService/RunGenerateImage') && method === 'POST') {
+      const raw = await this._readBody(req);
+      let body = {};
+      try { body = JSON.parse(raw.toString('utf-8') || '{}'); } catch (_) {
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'x-rokbot-avatar-failure': 'invalid',
+        });
+        return res.end(JSON.stringify({ error: { error: '请填写头像描述。' } }));
+      }
+      this.avatarGenerateRequests.push({
+        path: pathname,
+        body,
+        headers: req.headers,
+        at: Date.now(),
+      });
+      const prompt = typeof body?.description === 'string' ? body.description.trim()
+        : typeof body?.subject === 'string' ? body.subject.trim() : '';
+      if (!prompt) {
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'x-rokbot-avatar-failure': 'invalid',
+        });
+        return res.end(JSON.stringify({ error: { error: '请填写头像描述。' } }));
+      }
+      if (this.avatarGenerateDelayMs > 0) {
+        const aborted = await new Promise(resolve => {
+          const timer = setTimeout(() => resolve(false), this.avatarGenerateDelayMs);
+          const onClose = () => {
+            if (!res.writableFinished) {
+              clearTimeout(timer);
+              resolve(true);
+            }
+          };
+          req.once('close', onClose);
+          res.once('close', onClose);
+        });
+        if (aborted || res.destroyed) return;
+      }
+      if (this.avatarGenerateError) {
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'x-rokbot-avatar-failure': 'provider',
+        });
+        return res.end(JSON.stringify({ error: { error: String(this.avatarGenerateError) } }));
+      }
+      const png = this._makeSampleAvatarPng(128);
+      return this._json(res, 200, {
+        success: {
+          imageData: png.toString('base64'),
+          mimeType: 'image/png',
+        },
+      });
+    }
+
+    // Save Bot Avatar Bytes: POST /api/setAgentAvatarBytes
+    if (pathname === '/api/setAgentAvatarBytes' && method === 'POST') {
+      const raw = await this._readBody(req);
+      let body = {};
+      try { body = JSON.parse(raw.toString('utf-8') || '{}'); } catch (_) {
+        return this._json(res, 400, { error: 'Invalid JSON' });
+      }
+      const agent = this.agents.find(a => a.id === body.id);
+      if (!agent) return this._json(res, 404, { error: 'Agent not found' });
+      const b64 = typeof body.pngBase64 === 'string' ? body.pngBase64.trim() : '';
+      if (b64) {
+        const buf = Buffer.from(b64, 'base64');
+        this.agentAvatarBytes.set(agent.id, buf);
+        agent.avatarVersion = (agent.avatarVersion || 0) + 1;
+        agent.avatarDataUrl = `data:image/png;base64,${b64}`;
+        agent.avatarUrl = `/avatars/${agent.id}?v=${agent.avatarVersion}`;
+        this.avatarSaveRequests.push({ id: agent.id, bytes: buf.length, at: Date.now() });
+      } else {
+        this.agentAvatarBytes.delete(agent.id);
+        agent.avatarVersion = (agent.avatarVersion || 0) + 1;
+        agent.avatarDataUrl = null;
+        agent.avatarUrl = null;
+        this.avatarSaveRequests.push({ id: agent.id, bytes: 0, at: Date.now() });
+      }
+      const now = Date.now();
+      agent.updatedAt = now;
+      agent.updatedAtMs = now;
+      const slim = this._wantsSlimAvatars(req);
+      const serialized = this._serializeAgent(agent, slim);
+      this._broadcastEvent('agent-upserted', { activeAgentId: agent.id, agent: this._serializeAgent(agent, false) });
+      return this._json(res, 200, serialized);
+    }
+
+    // Serve stored Bot Avatar PNG: GET /avatars/:id
+    if (pathname.startsWith('/avatars/') && method === 'GET') {
+      const id = decodeURIComponent(pathname.slice('/avatars/'.length));
+      const buf = this.agentAvatarBytes.get(id);
+      if (!buf) {
+        return this._json(res, 404, { error: 'Avatar not found' });
+      }
+      res.writeHead(200, {
+        'Content-Type': 'image/png',
+        'Content-Length': String(buf.length),
+        'Cache-Control': 'no-store',
+      });
+      return res.end(buf);
+    }
+
     // Delete Bots: POST /api/deleteAgents
     if (pathname === '/api/deleteAgents' && method === 'POST') {
       const raw = await this._readBody(req);
@@ -2838,8 +2954,60 @@ export class MockHostServer {
     // App Intents RPC: POST /local/app-intents/:method
     if (pathname.startsWith('/local/app-intents/') && method === 'POST') {
       const intentMethod = pathname.slice('/local/app-intents/'.length);
+      const serializeIntentAgent = a => ({
+        id: a.id,
+        agentId: a.id,
+        legacyAgentId: a.id,
+        name: a.name || '',
+        description: a.description || '',
+        title: a.title || '',
+        avatarShape: a.avatarShape || '',
+        avatarColor: a.avatarColor || '',
+        ...(a.avatarUrl ? { avatarUrl: a.avatarUrl } : {}),
+        ...(a.avatarVersion ? { avatarVersion: a.avatarVersion } : {}),
+        createdAtMs: String(a.createdAtMs ?? 0),
+        updatedAtMs: String(a.updatedAtMs ?? 0),
+        viewerIsOwner: true,
+        harness: 'temporal',
+        role: a.role || 'assistant',
+      });
       if (intentMethod === 'ListGrokBotAgents') {
-        return this._json(res, 200, { agents: this.agents.map(a => ({ id: a.id, name: a.name })) });
+        return this._json(res, 200, { agents: this.agents.map(serializeIntentAgent), slackConnections: [] });
+      }
+      if (intentMethod === 'UpdateGrokBotAgent') {
+        const raw = await this._readBody(req);
+        let body = {};
+        try { body = JSON.parse(raw.toString('utf-8') || '{}'); } catch (_) {
+          return this._json(res, 400, { error: 'Invalid JSON' });
+        }
+        const agent = this.agents.find(a => a.id === body.id);
+        if (!agent) return this._json(res, 404, { error: 'Bot not found' });
+        if (typeof body.name === 'string') agent.name = body.name.trim();
+        if (typeof body.description === 'string') agent.description = body.description.trim();
+        if (typeof body.title === 'string') agent.title = body.title.trim();
+        if (typeof body.avatarShape === 'string') agent.avatarShape = body.avatarShape;
+        if (typeof body.avatarColor === 'string') agent.avatarColor = body.avatarColor;
+        if (typeof body.avatarDataUrl === 'string' && body.avatarDataUrl.length > 0) {
+          const match = /^data:image\/(?:png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(body.avatarDataUrl);
+          if (!match) return this._json(res, 400, { error: 'Invalid avatarDataUrl' });
+          const buf = Buffer.from(match[1], 'base64');
+          this.agentAvatarBytes.set(agent.id, buf);
+          agent.avatarVersion = (agent.avatarVersion || 0) + 1;
+          agent.avatarDataUrl = body.avatarDataUrl;
+          agent.avatarUrl = `/avatars/${agent.id}?v=${agent.avatarVersion}`;
+          this.avatarSaveRequests.push({ id: agent.id, bytes: buf.length, via: 'UpdateGrokBotAgent', at: Date.now() });
+        } else if (body.clearAvatar !== undefined && body.clearAvatar !== null) {
+          this.agentAvatarBytes.delete(agent.id);
+          agent.avatarVersion = (agent.avatarVersion || 0) + 1;
+          agent.avatarDataUrl = null;
+          agent.avatarUrl = null;
+          this.avatarSaveRequests.push({ id: agent.id, bytes: 0, via: 'UpdateGrokBotAgent', at: Date.now() });
+        }
+        const now = Date.now();
+        agent.updatedAt = now;
+        agent.updatedAtMs = now;
+        this._broadcastEvent('agent-upserted', { activeAgentId: agent.id, agent: this._serializeAgent(agent, false) });
+        return this._json(res, 200, { agent: serializeIntentAgent(agent) });
       }
       if (intentMethod === 'SendGrokBotUserMessage') {
         return this._json(res, 200, { accepted: true, sendId: crypto.randomUUID() });
@@ -3107,5 +3275,68 @@ export class MockHostServer {
       }));
       ws.close();
     });
+  }
+
+  /** Builds a valid, visually distinct RGBA PNG (orange/coral fox-inspired badge on teal backdrop). */
+  _makeSampleAvatarPng(size = 128) {
+    const stride = 1 + size * 4;
+    const raw = Buffer.alloc(stride * size);
+    const cx = size / 2;
+    const cy = size / 2;
+    const rOuter = size * 0.36;
+    for (let y = 0; y < size; y++) {
+      const row = y * stride;
+      raw[row] = 0; // filter type 0
+      for (let x = 0; x < size; x++) {
+        const off = row + 1 + x * 4;
+        const dx = x - cx;
+        const dy = y - cy;
+        const dist = Math.hypot(dx, dy);
+        let r = 24, g = 148, b = 142; // teal background
+        if (dist <= rOuter) {
+          r = 245; g = 124; b = 32; // bright orange center
+          // simple symmetric eyes + nose for unmistakable visual verification
+          const eyeY = cy - size * 0.05;
+          const eyeOff = size * 0.12;
+          if (Math.hypot(x - (cx - eyeOff), y - eyeY) <= size * 0.045
+              || Math.hypot(x - (cx + eyeOff), y - eyeY) <= size * 0.045
+              || Math.hypot(x - cx, y - (cy + size * 0.09)) <= size * 0.04) {
+            r = 35; g = 24; b = 20;
+          }
+        }
+        raw[off] = r;
+        raw[off + 1] = g;
+        raw[off + 2] = b;
+        raw[off + 3] = 255;
+      }
+    }
+    const crc32 = buf => {
+      let c = 0xffffffff;
+      for (let i = 0; i < buf.length; i++) {
+        c ^= buf[i];
+        for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+      }
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const chunk = (type, data) => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const t = Buffer.from(type, 'ascii');
+      const crc = Buffer.alloc(4);
+      crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+      return Buffer.concat([len, t, data, crc]);
+    };
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(size, 0);
+    ihdr.writeUInt32BE(size, 4);
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // RGBA
+    const idat = zlib.deflateSync(raw);
+    return Buffer.concat([
+      Buffer.from('89504e470d0a1a0a', 'hex'),
+      chunk('IHDR', ihdr),
+      chunk('IDAT', idat),
+      chunk('IEND', Buffer.alloc(0)),
+    ]);
   }
 }

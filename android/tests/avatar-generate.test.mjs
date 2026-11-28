@@ -11,6 +11,7 @@ import {
   BACKEND_LOCAL_BYPASS_RPCS,
   buildBackendCallBody,
   discoverHbcAnchors,
+  parseHbcV98,
 } from '../patchers/build-hbc-recipe.mjs';
 import { patchHermesBundleSafely } from '../patchers/hermes.mjs';
 import { entryBytes, readZip } from '../patchers/signing.mjs';
@@ -150,10 +151,14 @@ function buildSyntheticHbcWithBackendCall(extraStrings = []) {
   return buf;
 }
 
-test('BACKEND_LOCAL_BYPASS_RPCS includes aiserver.v1.AiService/RunGenerateImage', () => {
+test('BACKEND_LOCAL_BYPASS_RPCS includes RunGenerateImage and UpdateGrokBotAgent', () => {
   assert.ok(
     BACKEND_LOCAL_BYPASS_RPCS.includes('aiserver.v1.AiService/RunGenerateImage'),
     'BackendClient.call / callPublic whitelist must bypass cloud auth for RunGenerateImage'
+  );
+  assert.ok(
+    BACKEND_LOCAL_BYPASS_RPCS.includes('aiserver.v1.GrokBotService/UpdateGrokBotAgent'),
+    'BackendClient.call / callPublic whitelist must bypass cloud auth for UpdateGrokBotAgent (saving generated avatar)'
   );
 });
 
@@ -227,21 +232,95 @@ for (const { label, xapk } of OFFICIAL_XAPKS) {
 
       const vm = new HbcVm(patched.buffer);
       for (const fnAnchor of [anchors.call, anchors.callPublic]) {
-        const calls = [];
-        const client = {
-          post(...args) {
-            calls.push({ thisArg: this, args });
-            return 'avatar-ok';
-          },
-        };
-        const req = { description: 'cyberpunk owl', modelId: 'grok-4.5', maxMode: false, aspectRatio: '1:1' };
-        const opts = { timeoutMs: 30000 };
-        const res = vm.run(fnAnchor.index, null, client, ['aiserver.v1.AiService/RunGenerateImage', req, opts]);
-        assert.equal(res, 'avatar-ok', `${label} ${fnAnchor.name} must return post() result`);
-        assert.equal(calls.length, 1);
-        assert.equal(calls[0].thisArg, client);
-        assert.deepEqual(calls[0].args, ['aiserver.v1.AiService/RunGenerateImage', req, undefined, opts]);
+        for (const rpcPath of ['aiserver.v1.AiService/RunGenerateImage', 'aiserver.v1.GrokBotService/UpdateGrokBotAgent']) {
+          const calls = [];
+          const client = {
+            post(...args) {
+              calls.push({ thisArg: this, args });
+              return 'avatar-ok';
+            },
+          };
+          const req = rpcPath.endsWith('RunGenerateImage')
+            ? { description: 'cyberpunk owl', modelId: 'grok-4.5', maxMode: false, aspectRatio: '1:1' }
+            : { id: 'agent-default', avatarDataUrl: 'data:image/png;base64,AAAA' };
+          const opts = { timeoutMs: 30000 };
+          const res = vm.run(fnAnchor.index, null, client, [rpcPath, req, opts]);
+          assert.equal(res, 'avatar-ok', `${label} ${fnAnchor.name} must return post() result for ${rpcPath}`);
+          assert.equal(calls.length, 1);
+          assert.equal(calls[0].thisArg, client);
+          assert.deepEqual(calls[0].args, [rpcPath, req, undefined, opts]);
+        }
       }
+
+      // Verify JS BackendDeadlines gives RunGenerateImage 180s (covers 50-90s image generation).
+      const u32 = off => origBuf.readUInt32LE(off);
+      const align4 = n => (n + 3) & ~3;
+      let p = 128;
+      p = align4(p + 12 * u32(40)); // functionHeaders
+      p = align4(p + 4 * u32(44));  // stringKinds
+      p = align4(p + 4 * u32(48));  // identifierHashes
+      p = align4(p + 4 * u32(52));  // smallStringTable
+      p = align4(p + 8 * u32(56));  // overflowStringTable
+      p = align4(p + u32(60));      // stringStorage -> literalValueBuffer follows directly
+      const litBuf = origBuf.subarray(p, p + u32(80));
+      const hbc = parseHbcV98(origBuf);
+      const strId = hbc.strings.indexOf('aiserver.v1.AiService/RunGenerateImage');
+      assert.ok(strId >= 0, `${label} must contain RunGenerateImage string`);
+      let found180s = false;
+      for (let off = 0; off + 7 <= litBuf.length; off++) {
+        const tag0 = litBuf[off];
+        let afterStr = -1;
+        if (tag0 === 0x41 && off + 5 <= litBuf.length && litBuf.readUInt32LE(off + 1) === strId) afterStr = off + 5;
+        else if (tag0 === 0x51 && off + 3 <= litBuf.length && litBuf.readUInt16LE(off + 1) === strId) afterStr = off + 3;
+        if (afterStr < 0 || afterStr >= litBuf.length) continue;
+        const tag1 = litBuf[afterStr];
+        if (tag1 === 0x71 && afterStr + 5 <= litBuf.length && litBuf.readInt32LE(afterStr + 1) === 180000) {
+          found180s = true;
+          break;
+        }
+        if (tag1 === 0x31 && afterStr + 9 <= litBuf.length && litBuf.readDoubleLE(afterStr + 1) === 180000) {
+          found180s = true;
+          break;
+        }
+      }
+      assert.ok(found180s, `${label} BackendDeadlines must assign 180000ms to RunGenerateImage`);
     }
   );
 }
+
+for (const hookName of ['R8OkHttpHook127.java', 'R8OkHttpHook126.java']) {
+  test(`${hookName} sets infinite OkHttp read/write timeouts so long image generation is not cut off at 60s`, () => {
+    const source = fs.readFileSync(path.join(SOURCE_DIR, hookName), 'utf8');
+    assert.match(source, /\.Q\(0L,\s*TimeUnit\.MILLISECONDS\)/, `${hookName} must set readTimeout to 0ms`);
+    assert.match(source, /\.R\(0L,\s*TimeUnit\.MILLISECONDS\)/, `${hookName} must set writeTimeout to 0ms`);
+    assert.doesNotMatch(source, /\.Q\(60000L,\s*TimeUnit\.MILLISECONDS\)/, `${hookName} must not cap readTimeout at 60s`);
+    assert.doesNotMatch(source, /\.R\(60000L,\s*TimeUnit\.MILLISECONDS\)/, `${hookName} must not cap writeTimeout at 60s`);
+  });
+}
+
+for (const name of ['R8OkHttpInterceptor127.java', 'R8OkHttpInterceptor126.java', 'R8OkHttpInterceptor.java', 'NetworkInterceptor.java']) {
+  test(`${name} logs RokBotAvatar failure diagnostics on RunGenerateImage errors`, () => {
+    const source = fs.readFileSync(path.join(SOURCE_DIR, name), 'utf8');
+    assert.match(source, /Log\.w\("RokBotAvatar",\s*"RunGenerateImage failed:/);
+  });
+}
+
+test('GatewayEndpointRouter.normalizeAvatarImageBody keeps description/aspectRatio and strips cloud modelId', () => {
+  const source = fs.readFileSync(path.join(SOURCE_DIR, 'GatewayEndpointRouter.java'), 'utf8');
+  const start = source.indexOf('public static byte[] normalizeAvatarImageBody(byte[] raw)');
+  const end = source.indexOf('public static String rewriteRpcPath', start);
+  const body = source.slice(start, end);
+  assert.match(body, /input\.opt\("description"\)/);
+  assert.match(body, /output\.put\("description",\s*description\)/);
+  assert.match(body, /input\.opt\("aspectRatio"\)/);
+  assert.match(body, /output\.put\("aspectRatio",\s*aspectRatio\)/);
+  assert.doesNotMatch(body, /output\.put\("modelId"/);
+  assert.doesNotMatch(body, /output\.put\("maxMode"/);
+});
+
+test('GatewayEndpointRouter routes UpdateGrokBotAgent to /local/app-intents/UpdateGrokBotAgent', () => {
+  const source = fs.readFileSync(path.join(SOURCE_DIR, 'GatewayEndpointRouter.java'), 'utf8');
+  assert.match(source, /"UpdateGrokBotAgent"\.equals\(method\)/);
+  const dex = fs.readFileSync(path.join(NATIVE_ROOT, 'bin/classes2.dex'));
+  assert.ok(dex.includes(Buffer.from('UpdateGrokBotAgent')), 'classes2.dex must contain UpdateGrokBotAgent route');
+});

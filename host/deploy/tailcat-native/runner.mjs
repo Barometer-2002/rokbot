@@ -26,12 +26,12 @@ if (stored.enabled === false && process.env.TAILCAT_IGNORE_DISABLED !== "1") { l
 const config = { mode: "serve", target, port, identity: stored.identity ?? undefined, derpMapURL: stored.derpMapURL || "", relay: stored.relay || "" };
 
 const child = spawn(binary, [], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ROKBOT_TAILCAT_DEBUG: "1" } });
-log(`started helper pid=${child.pid} target=${target} port=${port} relay=${config.relay || "(derp map)"}`);
+log(`started helper pid=${child.pid} target=${target} virtualPort=${port} (tailcat tunnel port, not host TCP) relay=${config.relay || "(derp map)"}`);
 child.stdin.write(JSON.stringify(config) + "\n"); // stdin stays open: helper exits when it closes
 let last = "", endpoints = [], netcheck = "", lastNetcheck = "", stopping = false;
 const writeStatus = status => {
   const out = { pid: child.pid, updatedAt: new Date().toISOString(), state: status.state, path: status.path, listening: status.listening,
-    accepted: status.accepted, forwarded: status.forwarded, error: status.error || "", publicKey: status.publicKey, endpoints, netcheck };
+    virtualPort: port, target, accepted: status.accepted, forwarded: status.forwarded, error: status.error || "", publicKey: status.publicKey, endpoints, netcheck };
   writePrivate(join(stateDir, "status.json"), JSON.stringify(out, null, 1) + "\n");
   const summary = `${status.state}/${status.listening ? "listening" : "not-listening"}${status.error ? " error=" + status.error : ""}`;
   if (summary !== last) { log(`status ${summary}`); last = summary; }
