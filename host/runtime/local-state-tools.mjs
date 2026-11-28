@@ -1289,11 +1289,26 @@ export function createLocalTranscriptReaderPort({ tm, session, agentId }) {
         text: msg.text.slice(0, 500),
         speaker: msg.speaker,
         timestampMs: msg.timestampMs,
+        ...(Number.isFinite(msg.timestampMs) ? { at: msg.timestampMs } : {}),
         ...(id === agentId ? {} : { sessionId: id, sessionLabel: labelFor(id) }),
       });
     }
-    return hits;
+    return { hits, searched: messages.length };
   };
+
+  // The harness renders every search outcome through coverageNotice(result.coverage), which reads
+  // coverage.kind unless coverage is the string 'complete'. An outcome without coverage therefore made
+  // every SearchTranscripts call throw: Cannot read properties of undefined (reading 'kind').
+  // Each scan here covers every spoken message, so the outcome is always complete; searched and matched
+  // feed the result header.
+  const searchOutcome = (hits, limit, searched, label) => ({
+    kind: 'ok',
+    hits: hits.slice(0, limit),
+    searched,
+    matched: hits.length,
+    coverage: 'complete',
+    ...(label ? { label } : {}),
+  });
 
   return {
     async resolveTranscriptId(_ctx, scope) {
@@ -1311,20 +1326,21 @@ export function createLocalTranscriptReaderPort({ tm, session, agentId }) {
     async searchTranscript(_ctx, target, req) {
       const targetId = resolveAgentId(target);
       if (!targetId) return { kind: 'refused', message: 'Unknown transcript target.' };
-      const hits = await searchInAgent(targetId, req);
-      const limit = req.limit ?? 10;
-      return { kind: 'ok', hits: hits.slice(0, limit) };
+      const { hits, searched } = await searchInAgent(targetId, req);
+      return searchOutcome(hits, req.limit ?? 10, searched, labelFor(targetId));
     },
     async searchReadableTranscripts(_ctx, req) {
       const agents = listAgents();
       const ids = [...new Set([agentId, ...agents.map((a) => a.id)])];
       const allHits = [];
+      let searched = 0;
       for (const id of ids) {
-        allHits.push(...await searchInAgent(id, req));
+        const found = await searchInAgent(id, req);
+        allHits.push(...found.hits);
+        searched += found.searched;
       }
       allHits.sort((a, b) => (b.timestampMs ?? 0) - (a.timestampMs ?? 0));
-      const limit = req.limit ?? 10;
-      return { kind: 'ok', hits: allHits.slice(0, limit) };
+      return searchOutcome(allHits, req.limit ?? 10, searched);
     },
   };
 }
