@@ -1,5 +1,7 @@
 package dev.rokbot.nativeapp;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Bitmap;
@@ -18,20 +20,22 @@ import android.view.GestureDetector;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
+import android.view.ViewParent;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.OverScroller;
 
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Zoomable image that never decodes more than the screen needs: a downsampled base layer for the whole image
- * plus {@link BitmapRegionDecoder} tiles at the sample size of the current zoom (the subsampling-scale-image-view
- * approach). Long screenshots open at the full width and scroll; text stays sharp at any zoom and no bitmap
- * comes near the GPU texture limit.
+ * Zoomable image that never decodes more than the screen needs: a subsampled base layer cached in an
+ * {@link LruCache} plus lazy {@link BitmapRegionDecoder} tiles at the sample size of the current zoom.
+ * Zooming transforms the view via {@link Matrix} without rebuilding bitmaps or requesting layout, and
+ * region-tile decodes pause while a pinch, zoom animation, fling, or page swipe is active.
  */
 final class ZoomImageView extends View {
     private static final String TAG = "RokBotImageViewer";
@@ -62,63 +66,103 @@ final class ZoomImageView extends View {
         int orientedHeight() { return rotation % 180 == 0 ? height : width; }
     }
 
-    private static final ExecutorService DECODER = Executors.newSingleThreadExecutor(r -> {
+    private static final ExecutorService BASE_DECODER = Executors.newFixedThreadPool(2, r -> {
+        Thread t = new Thread(r, "rokbot-image-base");
+        t.setPriority(Thread.NORM_PRIORITY);
+        return t;
+    });
+    private static final ExecutorService TILE_DECODER = Executors.newFixedThreadPool(2, r -> {
         Thread t = new Thread(r, "rokbot-image-tiles");
         t.setPriority(Thread.NORM_PRIORITY - 1);
         return t;
     });
-    private static final LruCache<String, Bitmap> TILES = new LruCache<String, Bitmap>(
-            (int) Math.min(96L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 6)) {
+
+    private static final LruCache<String, Bitmap> BASE_CACHE = new LruCache<String, Bitmap>(
+            (int) Math.min(48L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 8)) {
         @Override protected int sizeOf(String key, Bitmap value) { return value.getByteCount(); }
     };
+    private static final LruCache<String, Bitmap> TILES = new LruCache<String, Bitmap>(
+            (int) Math.min(64L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 6)) {
+        @Override protected int sizeOf(String key, Bitmap value) { return value.getByteCount(); }
+    };
+    private static final Set<String> PREFETCHING = ConcurrentHashMap.newKeySet();
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+    private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Matrix orient = new Matrix();
+    private final Matrix drawMatrix = new Matrix();
+    private final Matrix fullMatrix = new Matrix();
     private final Matrix inverse = new Matrix();
+    private final RectF visibleRect = new RectF();
+    private final RectF tileDstRect = new RectF();
+    private final StringBuilder tileKeyBuf = new StringBuilder(64);
     private final ScaleGestureDetector scaleDetector;
     private final GestureDetector gestureDetector;
     private final OverScroller scroller;
-    private final Set<String> pending = new HashSet<>();
+    private final Set<String> pending = ConcurrentHashMap.newKeySet();
     private final Object decoderLock = new Object();
+    private final AtomicInteger generation = new AtomicInteger();
 
     private Listener listener;
     private Source source;
     private BitmapRegionDecoder decoder;
+    private boolean decoderOpening;
     private Bitmap base;
     private int baseSample = 1;
-    private int generation;
-    private float scale = 1f;
+    private volatile float scale = 1f;
     private float minScale = 1f;
     private float maxScale = 4f;
     private float initialScale = 1f;
     private float transX;
     private float transY;
+    private volatile float visLeft;
+    private volatile float visTop;
+    private volatile float visRight;
+    private volatile float visBottom;
     private boolean laidOut;
+    private int laidOutW;
+    private int laidOutH;
     private boolean edgeAtDownLeft;
     private boolean edgeAtDownRight;
+    private boolean scaling;
+    private boolean zoomAnimating;
+    private boolean flinging;
+    private boolean pagingActive;
     private ValueAnimator zoomAnimator;
 
     ZoomImageView(Context context) {
         super(context);
         scroller = new OverScroller(context);
         scaleDetector = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            @Override public boolean onScaleBegin(ScaleGestureDetector d) {
+                scaling = true;
+                ViewParent p = getParent();
+                if (p != null) p.requestDisallowInterceptTouchEvent(true);
+                return true;
+            }
+
             @Override public boolean onScale(ScaleGestureDetector d) {
                 zoomTo(scale * d.getScaleFactor(), d.getFocusX(), d.getFocusY());
                 return true;
+            }
+
+            @Override public void onScaleEnd(ScaleGestureDetector d) {
+                scaling = false;
+                scheduleTileSettle();
             }
         });
         scaleDetector.setQuickScaleEnabled(true);
         gestureDetector = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onDown(MotionEvent e) {
                 scroller.forceFinished(true);
+                flinging = false;
                 edgeAtDownLeft = !canPan(-1);
                 edgeAtDownRight = !canPan(1);
                 return true;
             }
 
             @Override public boolean onScroll(MotionEvent e1, MotionEvent e2, float dx, float dy) {
-                if (scaleDetector.isInProgress()) return false;
+                if (scaleDetector.isInProgress() || scaling) return false;
                 transX -= dx;
                 transY -= dy;
                 clamp();
@@ -127,7 +171,7 @@ final class ZoomImageView extends View {
             }
 
             @Override public boolean onFling(MotionEvent e1, MotionEvent e2, float vx, float vy) {
-                if (scaleDetector.isInProgress() || e2.getPointerCount() > 1) return false;
+                if (scaleDetector.isInProgress() || scaling || e2.getPointerCount() > 1) return false;
                 if (Math.abs(vx) > 1.5f * Math.abs(vy) && Math.abs(vx) > 450f * getResources().getDisplayMetrics().density) {
                     if (vx < 0 && edgeAtDownRight && listener != null) { listener.onPage(1); return true; }
                     if (vx > 0 && edgeAtDownLeft && listener != null) { listener.onPage(-1); return true; }
@@ -156,46 +200,91 @@ final class ZoomImageView extends View {
 
     float getInitialScale() { return initialScale; }
 
-    /** Shows a prepared source; the base layer decodes in the background and the view draws as soon as it lands. */
+    boolean isScaling() { return scaling || scaleDetector.isInProgress(); }
+
+    void setPagingActive(boolean active) {
+        if (pagingActive == active) return;
+        pagingActive = active;
+        if (!active) scheduleTileSettle();
+    }
+
+    void resetZoom() {
+        if (source == null || getWidth() <= 0 || getHeight() <= 0) return;
+        if (zoomAnimator != null) zoomAnimator.cancel();
+        scroller.forceFinished(true);
+        flinging = false;
+        resetLayout();
+    }
+
+    /** Pre-decodes the downsampled base bitmap into {@link #BASE_CACHE} on a background thread. */
+    static void prefetchBase(final Source src, int viewW, int viewH) {
+        if (src == null) return;
+        final int w = Math.max(1, viewW);
+        final int h = Math.max(1, viewH);
+        final int sample = ImageViewerMath.displayBaseSampleSize(src.width, src.height, w, h, src.rotation);
+        final String cacheKey = baseCacheKey(src.key, sample);
+        Bitmap existing = BASE_CACHE.get(cacheKey);
+        if (existing != null && !existing.isRecycled()) return;
+        if (!PREFETCHING.add(cacheKey)) return;
+        BASE_DECODER.execute(() -> {
+            try {
+                Bitmap b = decodeBaseBitmap(src.path, sample);
+                if (b != null) BASE_CACHE.put(cacheKey, b);
+            } finally {
+                PREFETCHING.remove(cacheKey);
+            }
+        });
+    }
+
+    private static String baseCacheKey(String key, int sample) {
+        return key + "@" + sample;
+    }
+
+    private static Bitmap decodeBaseBitmap(String path, int sample) {
+        try {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inSampleSize = sample;
+            o.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            return BitmapFactory.decodeFile(path, o);
+        } catch (Throwable t) {
+            Log.w(TAG, "base decode failed: " + t);
+            return null;
+        }
+    }
+
+    /** Shows a prepared source; cached base bitmaps land immediately, misses decode off the UI thread. */
     void setSource(Source next) {
         release();
         source = next;
         laidOut = false;
-        final int gen = ++generation;
-        if (next == null) { invalidate(); return; }
+        laidOutW = 0;
+        laidOutH = 0;
+        final int gen = generation.incrementAndGet();
+        if (next == null) {
+            invalidate();
+            return;
+        }
         if (getWidth() > 0 && getHeight() > 0) resetLayout();
         final int viewW = Math.max(1, getWidth() > 0 ? getWidth() : getResources().getDisplayMetrics().widthPixels);
         final int viewH = Math.max(1, getHeight() > 0 ? getHeight() : getResources().getDisplayMetrics().heightPixels);
-        DECODER.execute(() -> {
-            BitmapRegionDecoder d = null;
-            Bitmap b = null;
-            int sample;
-            float min = ImageViewerMath.minScale(next.orientedWidth(), next.orientedHeight(), viewW, viewH);
-            sample = ImageViewerMath.baseSampleSize(next.width, next.height, min);
-            try {
-                try {
-                    d = BitmapRegionDecoder.newInstance(next.path, false);
-                } catch (Throwable unsupported) {
-                    d = null; // GIF and other formats: base layer only.
-                }
-                BitmapFactory.Options o = new BitmapFactory.Options();
-                o.inSampleSize = sample;
-                o.inPreferredConfig = Bitmap.Config.ARGB_8888;
-                b = BitmapFactory.decodeFile(next.path, o);
-            } catch (Throwable t) {
-                Log.w(TAG, "base decode failed: " + t);
-            }
-            final BitmapRegionDecoder fd = d;
-            final Bitmap fb = b;
-            final int fs = sample;
+        final int sample = ImageViewerMath.displayBaseSampleSize(next.width, next.height, viewW, viewH, next.rotation);
+        final String cacheKey = baseCacheKey(next.key, sample);
+        final Bitmap cached = BASE_CACHE.get(cacheKey);
+        if (cached != null && !cached.isRecycled()) {
+            base = cached;
+            baseSample = sample;
+            if (listener instanceof LoadListener) ((LoadListener) listener).onLoaded(true);
+            invalidate();
+            return;
+        }
+        BASE_DECODER.execute(() -> {
+            if (gen != generation.get()) return;
+            final Bitmap fb = decodeBaseBitmap(next.path, sample);
+            if (fb != null) BASE_CACHE.put(cacheKey, fb);
             main.post(() -> {
-                if (gen != generation) {
-                    if (fd != null) fd.recycle();
-                    return;
-                }
-                synchronized (decoderLock) { decoder = fd; }
+                if (gen != generation.get()) return;
                 base = fb;
-                baseSample = fs;
+                baseSample = sample;
                 if (listener instanceof LoadListener) ((LoadListener) listener).onLoaded(fb != null);
                 invalidate();
             });
@@ -207,22 +296,24 @@ final class ZoomImageView extends View {
         void onLoaded(boolean ok);
     }
 
-    boolean isLoaded() { return base != null; }
+    boolean isLoaded() { return base != null && !base.isRecycled(); }
 
     void release() {
-        generation++;
+        generation.incrementAndGet();
         if (zoomAnimator != null) zoomAnimator.cancel();
         scroller.forceFinished(true);
+        flinging = false;
+        scaling = false;
+        zoomAnimating = false;
         pending.clear();
         final BitmapRegionDecoder old;
-        synchronized (decoderLock) { old = decoder; decoder = null; }
-        if (old != null) DECODER.execute(old::recycle);
-        if (source != null) evictTiles(source.key);
+        synchronized (decoderLock) {
+            old = decoder;
+            decoder = null;
+            decoderOpening = false;
+        }
+        if (old != null) TILE_DECODER.execute(old::recycle);
         base = null;
-    }
-
-    private static void evictTiles(String key) {
-        for (String k : TILES.snapshot().keySet()) if (k.startsWith(key + "/")) TILES.remove(k);
     }
 
     @Override protected void onDetachedFromWindow() {
@@ -233,7 +324,9 @@ final class ZoomImageView extends View {
 
     @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
-        if (source != null && w > 0 && h > 0) resetLayout();
+        if (source != null && w > 0 && h > 0 && (!laidOut || w != laidOutW || h != laidOutH)) {
+            resetLayout();
+        }
     }
 
     private void resetLayout() {
@@ -254,6 +347,8 @@ final class ZoomImageView extends View {
             default: break;
         }
         laidOut = true;
+        laidOutW = vw;
+        laidOutH = vh;
         invalidate();
     }
 
@@ -271,6 +366,14 @@ final class ZoomImageView extends View {
         return direction < 0 ? transX < -0.5f : transX > getWidth() - content + 0.5f;
     }
 
+    private boolean isInteracting() {
+        return scaling || zoomAnimating || flinging || !scroller.isFinished() || pagingActive;
+    }
+
+    private void scheduleTileSettle() {
+        if (!isInteracting()) postInvalidateOnAnimation();
+    }
+
     private void zoomTo(float target, float fx, float fy) {
         if (source == null) return;
         float next = Math.max(minScale, Math.min(maxScale, target));
@@ -285,10 +388,21 @@ final class ZoomImageView extends View {
     private void animateZoom(float target, float fx, float fy) {
         if (zoomAnimator != null) zoomAnimator.cancel();
         final float from = scale;
+        zoomAnimating = true;
         zoomAnimator = ValueAnimator.ofFloat(0f, 1f);
         zoomAnimator.setDuration(220);
         zoomAnimator.setInterpolator(new DecelerateInterpolator());
         zoomAnimator.addUpdateListener(a -> zoomTo(from + (target - from) * (float) a.getAnimatedValue(), fx, fy));
+        zoomAnimator.addListener(new AnimatorListenerAdapter() {
+            @Override public void onAnimationEnd(Animator animation) {
+                zoomAnimating = false;
+                scheduleTileSettle();
+            }
+
+            @Override public void onAnimationCancel(Animator animation) {
+                zoomAnimating = false;
+            }
+        });
         zoomAnimator.start();
     }
 
@@ -296,6 +410,7 @@ final class ZoomImageView extends View {
         if (source == null) return;
         int contentW = Math.round(source.orientedWidth() * scale), contentH = Math.round(source.orientedHeight() * scale);
         int minX = Math.min(0, getWidth() - contentW), minY = Math.min(0, getHeight() - contentH);
+        flinging = true;
         scroller.fling(Math.round(transX), Math.round(transY), Math.round(vx), Math.round(vy), minX, 0, minY, 0);
         postInvalidateOnAnimation();
     }
@@ -306,10 +421,17 @@ final class ZoomImageView extends View {
             transY = scroller.getCurrY();
             clamp();
             postInvalidateOnAnimation();
+        } else if (flinging) {
+            flinging = false;
+            scheduleTileSettle();
         }
     }
 
     @Override public boolean onTouchEvent(MotionEvent event) {
+        if (event.getPointerCount() > 1) {
+            ViewParent p = getParent();
+            if (p != null) p.requestDisallowInterceptTouchEvent(true);
+        }
         boolean handled = scaleDetector.onTouchEvent(event);
         handled |= gestureDetector.onTouchEvent(event);
         return handled || super.onTouchEvent(event);
@@ -317,49 +439,99 @@ final class ZoomImageView extends View {
 
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        if (source == null || !laidOut || base == null) return;
-        canvas.save();
-        canvas.translate(transX, transY);
-        canvas.scale(scale, scale);
-        canvas.concat(orient);
-        RectF dst = new RectF(0, 0, source.width, source.height);
-        canvas.drawBitmap(base, null, dst, paint);
+        if (source == null || !laidOut || base == null || base.isRecycled()) return;
+
+        int bw = base.getWidth(), bh = base.getHeight();
+        if (bw <= 0 || bh <= 0) return;
+
+        fullMatrix.set(orient);
+        fullMatrix.postScale(scale, scale);
+        fullMatrix.postTranslate(transX, transY);
+
+        drawMatrix.setScale(source.width / (float) bw, source.height / (float) bh);
+        drawMatrix.postConcat(fullMatrix);
+        canvas.drawBitmap(base, drawMatrix, paint);
 
         int sample = ImageViewerMath.sampleSize(scale);
-        if (sample < baseSample && hasDecoder()) {
-            // Visible part of the image in source pixels.
-            Matrix full = new Matrix(orient);
-            full.postScale(scale, scale);
-            full.postTranslate(transX, transY);
-            full.invert(inverse);
-            RectF visible = new RectF(0, 0, getWidth(), getHeight());
-            inverse.mapRect(visible);
-            List<int[]> tiles = ImageViewerMath.tiles(visible.left, visible.top, visible.right, visible.bottom,
-                    source.width, source.height, sample);
-            for (int[] t : tiles) {
-                String key = source.key + "/" + sample + "/" + t[0] + "/" + t[1];
-                Bitmap tile = TILES.get(key);
-                if (tile != null && !tile.isRecycled()) {
-                    dst.set(t[2], t[3], t[4], t[5]);
-                    canvas.drawBitmap(tile, null, dst, paint);
-                } else {
-                    requestTile(key, sample, new Rect(t[2], t[3], t[4], t[5]));
-                }
+        if (sample >= baseSample) return;
+
+        if (!fullMatrix.invert(inverse)) return;
+        visibleRect.set(0, 0, getWidth(), getHeight());
+        inverse.mapRect(visibleRect);
+        visLeft = visibleRect.left;
+        visTop = visibleRect.top;
+        visRight = visibleRect.right;
+        visBottom = visibleRect.bottom;
+
+        boolean hasDec = hasDecoder();
+        boolean interacting = isInteracting();
+        if (!hasDec && !interacting) {
+            ensureDecoderAsync(source, generation.get());
+            return;
+        }
+        if (!hasDec) return;
+
+        List<int[]> tiles = ImageViewerMath.tiles(visibleRect.left, visibleRect.top, visibleRect.right, visibleRect.bottom,
+                source.width, source.height, sample);
+        if (tiles.isEmpty()) return;
+
+        canvas.save();
+        canvas.concat(fullMatrix);
+        for (int i = 0; i < tiles.size(); i++) {
+            int[] t = tiles.get(i);
+            tileKeyBuf.setLength(0);
+            tileKeyBuf.append(source.key).append('/').append(sample).append('/').append(t[0]).append('/').append(t[1]);
+            String key = tileKeyBuf.toString();
+            Bitmap tile = TILES.get(key);
+            if (tile != null && !tile.isRecycled()) {
+                tileDstRect.set(t[2], t[3], t[4], t[5]);
+                canvas.drawBitmap(tile, null, tileDstRect, paint);
+            } else if (!interacting) {
+                requestTile(key, sample, new Rect(t[2], t[3], t[4], t[5]));
             }
         }
         canvas.restore();
     }
 
     private boolean hasDecoder() {
-        synchronized (decoderLock) { return decoder != null; }
+        synchronized (decoderLock) { return decoder != null && !decoder.isRecycled(); }
+    }
+
+    private void ensureDecoderAsync(final Source next, final int gen) {
+        synchronized (decoderLock) {
+            if (decoder != null || decoderOpening) return;
+            decoderOpening = true;
+        }
+        TILE_DECODER.execute(() -> {
+            BitmapRegionDecoder d = null;
+            if (gen == generation.get()) {
+                try {
+                    d = BitmapRegionDecoder.newInstance(next.path, false);
+                } catch (Throwable unsupported) {
+                    d = null; // GIF and other formats: base layer only.
+                }
+            }
+            final BitmapRegionDecoder fd = d;
+            main.post(() -> {
+                synchronized (decoderLock) {
+                    decoderOpening = false;
+                    if (gen != generation.get() || source != next) {
+                        if (fd != null) TILE_DECODER.execute(fd::recycle);
+                        return;
+                    }
+                    decoder = fd;
+                }
+                if (fd != null) invalidate();
+            });
+        });
     }
 
     private void requestTile(final String key, final int sample, final Rect region) {
         if (!pending.add(key)) return;
-        final int gen = generation;
-        DECODER.execute(() -> {
+        final int gen = generation.get();
+        TILE_DECODER.execute(() -> {
             Bitmap bitmap = null;
-            if (gen == generation && stillWanted(sample)) {
+            if (gen == generation.get() && stillWanted(sample, region)) {
                 synchronized (decoderLock) {
                     if (decoder != null && !decoder.isRecycled()) {
                         try {
@@ -377,15 +549,20 @@ final class ZoomImageView extends View {
             main.post(() -> {
                 pending.remove(key);
                 if (result == null) return;
-                if (gen != generation) { result.recycle(); return; }
+                if (gen != generation.get()) {
+                    result.recycle();
+                    return;
+                }
                 TILES.put(key, result);
                 invalidate();
             });
         });
     }
 
-    /** Skip tiles of a zoom level the user already left (read without locking: a stale answer only costs a decode). */
-    private boolean stillWanted(int sample) {
-        return ImageViewerMath.sampleSize(scale) == sample;
+    /** Skip tiles whose zoom level or visible viewport changed before decode started. */
+    private boolean stillWanted(int sample, Rect region) {
+        if (ImageViewerMath.sampleSize(scale) != sample) return false;
+        return region.right >= visLeft && region.left <= visRight
+                && region.bottom >= visTop && region.top <= visBottom;
     }
 }

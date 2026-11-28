@@ -81,6 +81,129 @@ final class ImageViewerMath {
     }
 
     /**
+     * Subsampled base-layer size tailored to the target viewport so decoding stays fast and bounded in memory
+     * while preserving full sharpness at initial zoom.
+     */
+    static int displayBaseSampleSize(int srcW, int srcH, int viewW, int viewH, int rotation) {
+        if (srcW <= 0 || srcH <= 0) return 1;
+        int ow = rotation % 180 == 0 ? srcW : srcH;
+        int oh = rotation % 180 == 0 ? srcH : srcW;
+        float min = (viewW > 0 && viewH > 0) ? minScale(ow, oh, viewW, viewH) : 1f;
+        int sample = baseSampleSize(srcW, srcH, min);
+        long targetPixels = (viewW > 0 && viewH > 0)
+                ? Math.min(BASE_MAX_PIXELS, Math.max(1024L * 1024L, (long) viewW * viewH * 3L / 2L))
+                : BASE_MAX_PIXELS;
+        while ((srcW / sample > BASE_MAX_EDGE || srcH / sample > BASE_MAX_EDGE
+                || (long) (srcW / sample) * (srcH / sample) > targetPixels)
+                && sample < (1 << 12)
+                && (srcW / (sample * 2)) >= 1
+                && (srcH / (sample * 2)) >= 1) {
+            sample *= 2;
+        }
+        return sample;
+    }
+
+    static int clampPageIndex(int index, int size) {
+        if (size <= 0) return -1;
+        if (index < 0) return 0;
+        if (index >= size) return size - 1;
+        return index;
+    }
+
+    static boolean isSwipeCommit(float offsetPx, float velocityPxPerSec, int pageWidth,
+            float minFlingVelocityPxPerSec, float touchSlopPx) {
+        if (pageWidth <= 0) return false;
+        if (Math.abs(offsetPx) >= pageWidth * 0.28f) return true;
+        if (offsetPx != 0f && Math.signum(offsetPx) == Math.signum(velocityPxPerSec)) {
+            return Math.abs(velocityPxPerSec) >= minFlingVelocityPxPerSec && Math.abs(offsetPx) > touchSlopPx;
+        }
+        return false;
+    }
+
+    /** Normalizes local file paths and URIs into a comparable identity string. */
+    static String canonicalIdentity(String uri) {
+        if (uri == null) return "";
+        String s = uri.trim();
+        if (s.isEmpty()) return "";
+        if (s.regionMatches(true, 0, "data:", 0, 5)) return s;
+        String path = null;
+        if (s.startsWith("/")) {
+            path = s;
+        } else if (s.regionMatches(true, 0, "file://localhost/", 0, 17)) {
+            path = s.substring(16);
+        } else if (s.regionMatches(true, 0, "file:///", 0, 8)) {
+            path = s.substring(7);
+        } else if (s.regionMatches(true, 0, "file:/", 0, 6)) {
+            path = s.substring(5);
+        }
+        if (path != null) {
+            int hash = path.indexOf('#');
+            if (hash >= 0) path = path.substring(0, hash);
+            StringBuilder clean = new StringBuilder(path.length());
+            boolean prevSlash = false;
+            for (int i = 0; i < path.length(); i++) {
+                char c = path.charAt(i);
+                if (c == '/') {
+                    if (!prevSlash) clean.append(c);
+                    prevSlash = true;
+                } else {
+                    clean.append(c);
+                    prevSlash = false;
+                }
+            }
+            if (clean.length() == 0 || clean.charAt(0) != '/') clean.insert(0, '/');
+            return "file://" + clean;
+        }
+        return s;
+    }
+
+    static boolean sameIdentity(String a, String b) {
+        String ca = canonicalIdentity(a);
+        String cb = canonicalIdentity(b);
+        return !ca.isEmpty() && ca.equals(cb);
+    }
+
+    /**
+     * Resolves the gallery index by validating {@code preferredIndex} against {@code targetUri} first, then
+     * relocating by identity if the list shifted or reordered. Duplicate entries are disambiguated by strip
+     * center distance (if provided) or nearest index to {@code preferredIndex}. Returns -1 when absent.
+     */
+    static int resolveTargetIndex(List<String> gallery, int preferredIndex, String targetUri, float[] centerDistances) {
+        if (gallery == null || gallery.isEmpty()) return -1;
+        String targetCanon = canonicalIdentity(targetUri);
+        if (targetCanon.isEmpty()) {
+            return (preferredIndex >= 0 && preferredIndex < gallery.size()) ? preferredIndex : -1;
+        }
+        if (preferredIndex >= 0 && preferredIndex < gallery.size()
+                && targetCanon.equals(canonicalIdentity(gallery.get(preferredIndex)))) {
+            return preferredIndex;
+        }
+        boolean hasDistances = centerDistances != null && centerDistances.length == gallery.size();
+        int best = -1;
+        float bestDist = Float.MAX_VALUE;
+        int bestDelta = Integer.MAX_VALUE;
+        for (int i = 0; i < gallery.size(); i++) {
+            if (!targetCanon.equals(canonicalIdentity(gallery.get(i)))) continue;
+            if (hasDistances) {
+                float d = centerDistances[i];
+                if (best < 0 || d < bestDist) {
+                    best = i;
+                    bestDist = d;
+                }
+            } else if (preferredIndex >= 0) {
+                int delta = Math.abs(i - preferredIndex);
+                if (best < 0 || delta < bestDelta) {
+                    best = i;
+                    bestDelta = delta;
+                }
+            } else {
+                return i;
+            }
+        }
+        return best;
+    }
+
+    /**
      * Offset of content of the given size along one axis: centered when it fits, otherwise kept so no gap shows
      * at either edge.
      */
