@@ -418,6 +418,9 @@ if (configuredSeed || configuredArchive) {
   test('real 2bb5e41 seed boots all 49 extensions, runs SandAgentRunner + SendPipeline, and passes all contracts', async t => {
     const stateDir = await mkdtemp(join(tmpdir(), 'rokbot-2bb5e41-state-'));
     t.after(() => rm(stateDir, { recursive: true, force: true }));
+    // The recovered clocks and Host timers are unref()d; keep this process alive while the Host boots and runs.
+    const keepAlive = setInterval(() => {}, 1000);
+    t.after(() => clearInterval(keepAlive));
 
     let seedDir = configuredSeed;
     if (!seedDir && configuredArchive) {
