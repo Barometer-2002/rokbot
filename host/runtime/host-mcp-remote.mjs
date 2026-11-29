@@ -50,6 +50,22 @@ export async function createRemoteMcp(library) {
     return changed;
   };
   const original = (method, args = {}) => request("original", { method, args });
+  const accountRow = args => {
+    const rows=snapshot.display.servers;
+    const direct=rows.find(row=>String(row.id)===String(args.serverId) || row.serverIdentifier===args.serverIdentifier);
+    if(direct)return direct;
+    const matches=rows.filter(row=>args.serverUrl && row.config.url===args.serverUrl);
+    if(matches.length===1)return matches[0];
+    throw new Error('MCP account is not configured or its server identity is ambiguous.');
+  };
+  const defaultAccount = args => {
+    if(args.accountKey && args.accountKey!=='default') throw new Error('This Host supports one shared default account per connector.');
+  };
+  const disconnectAccount = async args => {
+    defaultAccount(args);const row=accountRow(args);
+    await original('removeMcpAccount',{serverId:String(row.id),accountLabel:'default'});
+    await refresh();
+  };
   const backend = {
     listTools: (identifiers) => request("list-tools", { identifiers }),
     executeTool: async (_context, args) => {
@@ -76,12 +92,15 @@ export async function createRemoteMcp(library) {
         },
       });
     },
-    checkAuthStatus: async () => ({
-      isAvailable: false,
-      requiresAuth: true,
-      hasValidToken: false,
-      error: "请在客户端的连接应用中完成授权。",
-    }),
+    checkAuthStatus: async args => {
+      defaultAccount(args);await refresh();const row=accountRow(args);
+      const signedIn=row.accounts.some(account=>account.accountKey==='default' && account.hasToken);
+      return {isAvailable:true,requiresAuth:!signedIn,hasValidToken:signedIn,signedIn,
+        ...signedIn?{}:{error:'请在客户端的连接应用中完成授权。'}};
+    },
+    deleteAccount: disconnectAccount,
+    logoutAccount: disconnectAccount,
+    renameAccount: async () => {throw new Error('This Host supports one shared default account per connector; account labels cannot be renamed.');},
     completeOAuth: async () => {
       throw new Error("请使用 Host OAuth 回调地址完成授权。");
     },

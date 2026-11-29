@@ -998,6 +998,7 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
     userComputers: localExecExt?.userComputers,
     rejectUnknownMachineIds: Boolean(localExecExt?.userComputers),
     mcp: mcpExt?.mcp,
+    attachBoxServers: mcpExt?.attachBoxServers,
     mcpManagement: mcpExt?.management ?? mcpExt?.mcpManagement,
     gates,
     streamTuning: library.resolveSandStreamTuning?.(process.env),
