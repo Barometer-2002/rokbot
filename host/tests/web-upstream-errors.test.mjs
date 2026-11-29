@@ -44,3 +44,27 @@ test('HTML error pages are not echoed into tool output', async t => {
     assert.equal(e.message,'Service returned HTTP 502');return true;
   });
 });
+
+test('serviceError redacts internal URLs, auth headers, sk- keys, and trims whitespace-only messages', async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    error: {
+      message: 'Relay http://127.0.0.1:8080/v1/chat failed via http://10.0.0.5:9000/proxy with Basic dXNlcjpwYXNz, x-api-key: raw-header-key, api_key=inline-key, sk-proj1234567890abcdef',
+    },
+  }), { status: 502, headers: { 'content-type': 'application/json' } });
+  await assert.rejects(serviceJson('https://example.test/search', { apiKey: 'other-key' }), error => {
+    assert.match(error.message, /\[redacted-url\]/);
+    assert.doesNotMatch(error.message, /127\.0\.0\.1|10\.0\.0\.5/);
+    assert.doesNotMatch(error.message, /dXNlcjpwYXNz|raw-header-key|inline-key|sk-proj1234567890abcdef/);
+    assert.match(error.message, /Basic \[redacted\]/);
+    return true;
+  });
+
+  globalThis.fetch = async () => new Response(JSON.stringify({ error: { message: '  \n\t  ' } }),
+    { status: 503, headers: { 'content-type': 'application/json' } });
+  await assert.rejects(serviceJson('https://example.test/search'), error => {
+    assert.equal(error.message, 'Service returned HTTP 503');
+    return true;
+  });
+});

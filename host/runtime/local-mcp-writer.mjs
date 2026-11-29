@@ -15,12 +15,12 @@ export function createLocalMcpWriter({ remote, readLocal, writeLocal, validate, 
     },
     async setConfig(next) {
       const servers={}; const existingRemote=remote.snapshot().config.mcpServers;
-      for (const [name,config] of Object.entries(next.mcpServers ?? {})) {
-        if (existingRemote[name]) {
+      for (const [name,config] of Object.entries(next?.mcpServers ?? {})) {
+        if (Object.hasOwn(existingRemote, name)) {
           if (JSON.stringify(existingRemote[name]) !== JSON.stringify(config)) throw new Error('Edit this remote MCP server in Connect Apps.');
           continue;
         }
-        if ('url' in config) throw new Error('Add remote HTTP MCP servers in Connect Apps; this tool currently supports local command servers.');
+        if (config && typeof config === 'object' && 'url' in config) throw new Error('Add remote HTTP MCP servers in Connect Apps; this tool currently supports local command servers.');
         servers[name]=config;
       }
       await writeLocal(validate({mcpServers:servers}));
