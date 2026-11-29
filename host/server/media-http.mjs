@@ -20,6 +20,21 @@ export async function boundedBody(response, limit = 8 * 1024 * 1024) {
     return Buffer.concat(parts);
   } catch (error) { response.destroy?.(); throw error; }
 }
+/** Keep a bounded provider error without echoing its credential or arbitrary HTML. */
+export async function serviceError(response, { apiKey, detail } = {}) {
+  if (detail === undefined) detail = (await boundedBody(response, 64 * 1024).catch(() => Buffer.alloc(0))).toString('utf8');
+  let reason = '';
+  try {
+    const data = JSON.parse(detail);
+    const candidate = data?.error?.message ?? data?.message ?? data?.detail;
+    if (typeof candidate === 'string') reason = candidate;
+  } catch { /* Do not forward arbitrary HTML or unstructured service output. */ }
+  if (apiKey) reason = reason.replaceAll(apiKey, '[redacted]');
+  reason = reason.replace(/Bearer\s+[^\s"'<>]+/gi, 'Bearer [redacted]').replace(/[\r\n\t]/g, ' ').slice(0, 512);
+  const retryAfter = response.headers.get('retry-after');
+  return Object.assign(new HttpError(502, `Service returned HTTP ${response.status}${reason ? `: ${reason}` : ''}`),
+    { upstreamStatus: response.status, ...(retryAfter ? { retryAfter } : {}) });
+}
 /** `form` sends multipart FormData (fetch sets the boundary); `body` sends JSON. */
 export async function serviceJson(url, { apiKey, signal, body, form, method, limit } = {}) {
   const response = await fetch(url, { method: method ?? (body === undefined && form === undefined ? 'GET' : 'POST'),
@@ -28,8 +43,7 @@ export async function serviceJson(url, { apiKey, signal, body, form, method, lim
       ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     ...(form !== undefined ? { body: form } : body === undefined ? {} : { body: JSON.stringify(body) }) });
   if (!response.ok) {
-    await response.body?.cancel();
-    throw Object.assign(new HttpError(502, `Service returned HTTP ${response.status}`), { upstreamStatus: response.status });
+    throw await serviceError(response, { apiKey });
   }
   let data;
   try { data = JSON.parse((await boundedBody(response, limit)).toString('utf8')); }
@@ -41,8 +55,7 @@ export async function serviceBytes(url, { apiKey, signal, method = 'GET', limit 
     headers: { accept: 'video/*,image/*,application/octet-stream,*/*',
       ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) } });
   if (!response.ok) {
-    await response.body?.cancel();
-    throw Object.assign(new HttpError(502, `Service returned HTTP ${response.status}`), { upstreamStatus: response.status });
+    throw await serviceError(response, { apiKey });
   }
   return boundedBody(response, limit);
 }
