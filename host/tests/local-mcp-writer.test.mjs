@@ -33,3 +33,21 @@ test('setConfig rejects null configs cleanly, avoids prototype collisions, and r
   assert.deepEqual(Object.keys(local.mcpServers), ['toString']);
   assert.throws(() => validateLocalMcp({ mcpServers: { 'playwright-proxy-w0': { command: 'node', args: [] } } }), /reserved/);
 });
+
+test('setConfig requires an explicit service map before replacing local configuration', async () => {
+  const existing = { mcpServers: { kept: { command: 'node', args: [] } } };
+  const writes = [];
+  const writer = createLocalMcpWriter({
+    remote: { enabled: false, snapshot: () => ({ config: { mcpServers: {} } }) },
+    readLocal: () => existing,
+    writeLocal: async next => { writes.push(next); },
+    validate: validateLocalMcp,
+    idFor: name => name,
+  });
+  for (const invalid of [undefined, null, {}, { mcpServers: null }, { mcpServers: [] }]) {
+    await assert.rejects(writer.setConfig(invalid), /Expected \{mcpServers:/);
+  }
+  assert.deepEqual(writes, []);
+  await writer.setConfig({ mcpServers: {} });
+  assert.deepEqual(writes, [{ mcpServers: {} }]);
+});

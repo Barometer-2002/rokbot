@@ -14,8 +14,13 @@ export function createLocalMcpWriter({ remote, readLocal, writeLocal, validate, 
       };
     },
     async setConfig(next) {
-      const servers={}; const existingRemote=remote.snapshot().config.mcpServers;
-      for (const [name,config] of Object.entries(next?.mcpServers ?? {})) {
+      if (!next || typeof next !== 'object' || Array.isArray(next) || !Object.hasOwn(next, 'mcpServers') ||
+          !next.mcpServers || typeof next.mcpServers !== 'object' || Array.isArray(next.mcpServers)) {
+        throw new Error('Expected {mcpServers:{...}}');
+      }
+      const servers = Object.create(null);
+      const existingRemote = remote.snapshot().config.mcpServers;
+      for (const [name,config] of Object.entries(next.mcpServers)) {
         if (Object.hasOwn(existingRemote, name)) {
           if (JSON.stringify(existingRemote[name]) !== JSON.stringify(config)) throw new Error('Edit this remote MCP server in Connect Apps.');
           continue;

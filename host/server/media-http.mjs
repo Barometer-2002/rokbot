@@ -20,26 +20,27 @@ export async function boundedBody(response, limit = 8 * 1024 * 1024) {
     return Buffer.concat(parts);
   } catch (error) { response.destroy?.(); throw error; }
 }
-/** Keep a bounded provider error without echoing its credential, internal URLs, or arbitrary HTML. */
-export async function serviceError(response, { apiKey, detail } = {}) {
-  if (detail === undefined) detail = (await boundedBody(response, 64 * 1024).catch(() => Buffer.alloc(0))).toString('utf8');
-  let reason = '';
+const quotaCodes = new Set(['insufficient_quota', 'quota_exhausted', 'quota_exceeded', 'api_key_quota_exhausted']);
+
+function isQuotaError(detail) {
   try {
     const data = JSON.parse(detail);
-    const candidate = data?.error?.message ?? data?.message ?? data?.detail;
-    if (typeof candidate === 'string') reason = candidate;
-  } catch { /* Do not forward arbitrary HTML or unstructured service output. */ }
-  if (apiKey) reason = reason.replaceAll(apiKey, '[redacted]');
-  reason = reason
-    .replace(/Bearer\s+[^\s"'<>]+/gi, 'Bearer [redacted]')
-    .replace(/Basic\s+[A-Za-z0-9+/=_-]+/gi, 'Basic [redacted]')
-    .replace(/((?:x-api-key|api[_-]?key|access[_-]?token|auth[_-]?token|token|secret)\s*[:=]\s*["']?)[^\s"',;<>}&]+/gi, '$1[redacted]')
-    .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, '[redacted]')
-    .replace(/https?:\/\/(?:localhost|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|169\.254\.\d+\.\d+|\[::1\]|host\.docker\.internal)(?::\d+)?(?:\/[^\s"'<>]*)?/gi, '[redacted-url]')
-    .replace(/[\r\n\t]/g, ' ')
-    .trim()
-    .slice(0, 512);
-  const retryAfter = response.headers?.get?.('retry-after');
+    if ([data?.error?.code, data?.error?.type, data?.code].some(code =>
+      typeof code === 'string' && quotaCodes.has(code.toLowerCase()))) return true;
+    const message = data?.error?.message ?? data?.message ?? data?.detail;
+    // Some relays report quota exhaustion without a machine-readable code.
+    return typeof message === 'string' && /^(?:(?:(?:api[ _-]?key|account)\s+)?quota\s+(?:exhausted|exceeded|has been exhausted)|you exceeded your current quota)\b/i.test(message.trim());
+  } catch { return false; }
+}
+
+/** Report a fixed reason for recognized errors without exposing upstream text. */
+export async function serviceError(response, { detail } = {}) {
+  if (detail === undefined) detail = (await boundedBody(response, 64 * 1024).catch(() => Buffer.alloc(0))).toString('utf8');
+  const reason = response.status === 429 && isQuotaError(detail) ? 'Quota exhausted' : '';
+  const retryHeader = response.headers?.get?.('retry-after')?.trim();
+  const retryDate = Date.parse(retryHeader);
+  const retryAfter = retryHeader && (/^\d+$/.test(retryHeader) ||
+    (Number.isFinite(retryDate) && new Date(retryDate).toUTCString() === retryHeader)) ? retryHeader : undefined;
   return Object.assign(new HttpError(502, `Service returned HTTP ${response.status}${reason ? `: ${reason}` : ''}`),
     { upstreamStatus: response.status, ...(retryAfter ? { retryAfter } : {}) });
 }
@@ -51,7 +52,7 @@ export async function serviceJson(url, { apiKey, signal, body, form, method, lim
       ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     ...(form !== undefined ? { body: form } : body === undefined ? {} : { body: JSON.stringify(body) }) });
   if (!response.ok) {
-    throw await serviceError(response, { apiKey });
+    throw await serviceError(response);
   }
   let data;
   try { data = JSON.parse((await boundedBody(response, limit)).toString('utf8')); }
@@ -63,7 +64,7 @@ export async function serviceBytes(url, { apiKey, signal, method = 'GET', limit 
     headers: { accept: 'video/*,image/*,application/octet-stream,*/*',
       ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) } });
   if (!response.ok) {
-    throw await serviceError(response, { apiKey });
+    throw await serviceError(response);
   }
   return boundedBody(response, limit);
 }
