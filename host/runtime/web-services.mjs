@@ -1,5 +1,5 @@
 import { check } from '../server/security.mjs';
-import { boundedBody, serviceJson } from '../server/media-http.mjs';
+import { boundedBody, serviceError, serviceJson } from '../server/media-http.mjs';
 import { readWebSettings, webRoute } from '../server/web-settings.mjs';
 
 function pageUrl(value) {
@@ -44,12 +44,12 @@ async function nativeAnthropic(provider, kind, value, signal) {
   let response = await send(forced ? { type: 'tool', name } : { type: 'auto' });
   if (response.status === 400 && forced) {
     const detail = (await boundedBody(response, 64 * 1024).catch(() => Buffer.alloc(0))).toString('utf8');
-    check(/tool[_ ]choice|forced tool/i.test(detail), 502, 'Service returned HTTP 400');
+    if (!/tool[_ ]choice|forced tool/i.test(detail)) throw await serviceError(response, { apiKey: provider.apiKey, detail });
     automaticToolChoice.add(key);
     console.warn(`[web] ${provider.model} rejects a forced tool choice; using automatic tool choice`);
     response = await send({ type: 'auto' });
   }
-  if (!response.ok) { await response.body?.cancel(); check(false, 502, `Service returned HTTP ${response.status}`); }
+  if (!response.ok) throw await serviceError(response, { apiKey: provider.apiKey });
   let result; try { result = JSON.parse((await boundedBody(response)).toString('utf8')); } catch { check(false, 502, 'Invalid native web response'); }
   // Parallel calls beyond max_uses come back as max_uses_exceeded errors; use whichever calls succeeded.
   const toolResults = (result.content?.filter(item => item.type === `${name}_tool_result`) ?? [])
