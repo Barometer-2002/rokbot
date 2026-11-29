@@ -20,7 +20,7 @@ export async function boundedBody(response, limit = 8 * 1024 * 1024) {
     return Buffer.concat(parts);
   } catch (error) { response.destroy?.(); throw error; }
 }
-/** Keep a bounded provider error without echoing its credential or arbitrary HTML. */
+/** Keep a bounded provider error without echoing its credential, internal URLs, or arbitrary HTML. */
 export async function serviceError(response, { apiKey, detail } = {}) {
   if (detail === undefined) detail = (await boundedBody(response, 64 * 1024).catch(() => Buffer.alloc(0))).toString('utf8');
   let reason = '';
@@ -30,8 +30,16 @@ export async function serviceError(response, { apiKey, detail } = {}) {
     if (typeof candidate === 'string') reason = candidate;
   } catch { /* Do not forward arbitrary HTML or unstructured service output. */ }
   if (apiKey) reason = reason.replaceAll(apiKey, '[redacted]');
-  reason = reason.replace(/Bearer\s+[^\s"'<>]+/gi, 'Bearer [redacted]').replace(/[\r\n\t]/g, ' ').slice(0, 512);
-  const retryAfter = response.headers.get('retry-after');
+  reason = reason
+    .replace(/Bearer\s+[^\s"'<>]+/gi, 'Bearer [redacted]')
+    .replace(/Basic\s+[A-Za-z0-9+/=_-]+/gi, 'Basic [redacted]')
+    .replace(/((?:x-api-key|api[_-]?key|access[_-]?token|auth[_-]?token|token|secret)\s*[:=]\s*["']?)[^\s"',;<>}&]+/gi, '$1[redacted]')
+    .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, '[redacted]')
+    .replace(/https?:\/\/(?:localhost|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|169\.254\.\d+\.\d+|\[::1\]|host\.docker\.internal)(?::\d+)?(?:\/[^\s"'<>]*)?/gi, '[redacted-url]')
+    .replace(/[\r\n\t]/g, ' ')
+    .trim()
+    .slice(0, 512);
+  const retryAfter = response.headers?.get?.('retry-after');
   return Object.assign(new HttpError(502, `Service returned HTTP ${response.status}${reason ? `: ${reason}` : ''}`),
     { upstreamStatus: response.status, ...(retryAfter ? { retryAfter } : {}) });
 }

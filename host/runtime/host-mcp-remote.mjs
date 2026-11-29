@@ -51,15 +51,18 @@ export async function createRemoteMcp(library) {
   };
   const original = (method, args = {}) => request("original", { method, args });
   const accountRow = args => {
-    const rows=snapshot.display.servers;
-    const direct=rows.find(row=>String(row.id)===String(args.serverId) || row.serverIdentifier===args.serverIdentifier);
-    if(direct)return direct;
-    const matches=rows.filter(row=>args.serverUrl && row.config.url===args.serverUrl);
-    if(matches.length===1)return matches[0];
+    const input = args ?? {};
+    const rows = snapshot.display.servers;
+    const direct = rows.find(row =>
+      (input.serverId != null && String(row.id) === String(input.serverId)) ||
+      (typeof input.serverIdentifier === 'string' && row.serverIdentifier === input.serverIdentifier));
+    if (direct) return direct;
+    const matches = rows.filter(row => input.serverUrl && row.config.url === input.serverUrl);
+    if (matches.length === 1) return matches[0];
     throw new Error('MCP account is not configured or its server identity is ambiguous.');
   };
   const defaultAccount = args => {
-    if(args.accountKey && args.accountKey!=='default') throw new Error('This Host supports one shared default account per connector.');
+    if (args?.accountKey && args.accountKey !== 'default') throw new Error('This Host supports one shared default account per connector.');
   };
   const disconnectAccount = async args => {
     defaultAccount(args);const row=accountRow(args);

@@ -16,6 +16,7 @@ export function validateLocalMcp(value) {
   for (const [name, config] of Object.entries(value.mcpServers)) {
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(name)) throw new Error('Invalid local MCP server name');
     if (name === 'cursor-box-computer') throw new Error('cursor-box-computer is reserved by the original Harness');
+    if (/^playwright-proxy-w\d+$/.test(name)) throw new Error('playwright-proxy-w* is reserved for Host browser MCP servers');
     if (!object(config) || typeof config.command !== 'string' || !config.command.trim() ||
         Object.keys(config).some(key => !['command', 'args', 'env'].includes(key)) ||
         (config.args !== undefined && (!Array.isArray(config.args) || config.args.some(arg => typeof arg !== 'string'))) ||
@@ -116,10 +117,13 @@ export async function startLocalHostMcp(context, library, {
   const unavailable = async () => { throw new Error('This local Host supports configured stdio MCP services; account services are unavailable'); };
   const backendMcpExec = new Proxy({}, { get: (_, name) => name === 'then' ? undefined : unavailable });
   const remote = await createRemoteMcp(library);
-  const accountWriter = createLocalMcpWriter({ remote, readLocal:()=>config, validate:validateLocalMcp, idFor,
-    writeLocal:async next=>{
-      await atomicJson(configPath,next);
-      desired=next; configError=undefined;
+  // `desired` is the last valid configuration; `configError` is the latest
+  // validation failure of mcp.json, reported after the retained config applies.
+  let desired = requested, configError = startupError;
+  const accountWriter = createLocalMcpWriter({ remote, readLocal: () => desired, validate: validateLocalMcp, idFor,
+    writeLocal: async next => {
+      await atomicJson(configPath, next);
+      desired = next; configError = undefined;
       await enqueue(applyDesired);
     } });
   if (remote.enabled) await remote.refresh().catch(() => log('connector service is starting; retry scheduled'));
@@ -160,9 +164,6 @@ export async function startLocalHostMcp(context, library, {
     await atomicJson(statusPath, { ready: false, pid: process.pid, revision,
       updatedAt: new Date().toISOString(), error: error.message, retainedServers: Object.keys(config.mcpServers) });
   }
-  // `desired` is the last valid configuration; `configError` is the latest
-  // validation failure of mcp.json, reported after the retained config applies.
-  let desired = requested, configError = startupError;
   let retryTimer = null, retryDelay = 0;
   const enqueue = task => {
     operations = operations.catch(() => {}).then(async () => { if (!stopped) await task(); });
@@ -240,14 +241,16 @@ export async function startLocalHostMcp(context, library, {
         if (browserBoxServers(context.deps['forever-box'].box)[identifier]) await hostMcp.reconcileBoxServers();
       } }),
     applicationRpc: applications.rpc,
-    management: remote.enabled ? {...hostMcp.management, setInstructions:async args=>{
-      const row=remote.snapshot().display.servers.find(row=>String(row.id)===String(args.serverId));
-      if(row){
-        await remote.original('setMcpCustomInstructions',{serverId:String(row.id),instructions:args.instructions});
+    management: remote.enabled ? { ...hostMcp.management, setInstructions: async args => {
+      const row = args?.serverId != null
+        ? remote.snapshot().display.servers.find(row => String(row.id) === String(args.serverId))
+        : undefined;
+      if (row) {
+        await remote.original('setMcpCustomInstructions', { serverId: String(row.id), instructions: args.instructions });
         await remote.refresh();
       }
       return hostMcp.management.setInstructions(args);
-    }} : hostMcp.management,
+    } } : hostMcp.management,
     plugins: hostMcp.plugins,
     listBoxServers: names => hostMcp.listBoxServers(names),
     attachBoxServers: () => hostMcp.reconcileBoxServers(),

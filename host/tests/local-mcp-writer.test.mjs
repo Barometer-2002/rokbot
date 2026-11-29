@@ -14,3 +14,22 @@ test('native add/remove edits persist local stdio servers and leave remote entri
   await assert.rejects(writer.setConfig({mcpServers:{bad:{url:'https://other.test/mcp'}}}),/Connect Apps/);
   assert.deepEqual(Object.keys(local.mcpServers),['added']);
 });
+
+test('setConfig rejects null configs cleanly, avoids prototype collisions, and reserves playwright-proxy-w*', async () => {
+  let local = { mcpServers: {} };
+  const remote = {
+    enabled: true,
+    snapshot: () => ({ config: { mcpServers: {} }, display: { servers: [] } }),
+  };
+  const writer = createLocalMcpWriter({
+    remote,
+    readLocal: () => local,
+    writeLocal: async next => { local = next; },
+    validate: validateLocalMcp,
+    idFor: name => name,
+  });
+  await assert.rejects(writer.setConfig({ mcpServers: { broken: null } }), /Invalid stdio configuration/);
+  await writer.setConfig({ mcpServers: { toString: { command: 'node', args: ['ok.mjs'] } } });
+  assert.deepEqual(Object.keys(local.mcpServers), ['toString']);
+  assert.throws(() => validateLocalMcp({ mcpServers: { 'playwright-proxy-w0': { command: 'node', args: [] } } }), /reserved/);
+});
