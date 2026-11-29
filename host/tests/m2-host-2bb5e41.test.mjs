@@ -415,12 +415,12 @@ const configuredSeed = process.env.ROKBOT_TEST_HOST_SEED || process.env.PROKBOT_
 const configuredArchive = process.env.ROKBOT_TEST_HOST_ARCHIVE || process.env.PROKBOT_TEST_HOST_ARCHIVE;
 
 if (configuredSeed || configuredArchive) {
-  test('real 2bb5e41 seed boots all 49 extensions, runs SandAgentRunner + SendPipeline, and passes all contracts', async t => {
+  test('real 2bb5e41 seed boots all 49 extensions, runs SandAgentRunner + SendPipeline, and passes all contracts', { timeout: 120_000 }, async t => {
     const stateDir = await mkdtemp(join(tmpdir(), 'rokbot-2bb5e41-state-'));
     t.after(() => rm(stateDir, { recursive: true, force: true }));
-    // The recovered clocks and Host timers are unref()d; keep this process alive while the Host boots and runs.
-    const keepAlive = setInterval(() => {}, 1000);
-    t.after(() => clearInterval(keepAlive));
+    // The recovered clocks and Host timers are unref()d; bound keepalive to the test timeout.
+    const keepAlive = setTimeout(() => {}, 120_000);
+    t.after(() => clearTimeout(keepAlive));
 
     let seedDir = configuredSeed;
     if (!seedDir && configuredArchive) {

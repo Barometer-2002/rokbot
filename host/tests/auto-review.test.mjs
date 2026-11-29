@@ -340,10 +340,10 @@ test('"always" approves (the client saved the allow rule itself)', async () => {
   assert.equal(settled[0].status, 'always');
 });
 
-test('an unanswered card expires after its TTL', async t => {
-  // The card timer is unref()d so it never holds the Host open; keep this test process alive until it fires.
-  const keepAlive = setInterval(() => {}, 1000);
-  t.after(() => clearInterval(keepAlive));
+test('an unanswered card expires after its TTL', { timeout: 5_000 }, async t => {
+  // The card timer is unref()d so it never holds the Host open; bound keepalive to the test timeout.
+  const keepAlive = setTimeout(() => {}, 5_000);
+  t.after(() => clearTimeout(keepAlive));
   const { controller, settled, awaiting } = cardHarness({ ttlMs: 20 });
   const answer = await controller.requestApproval(shellRequest());
   assert.equal(answer.approved, false);
