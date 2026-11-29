@@ -5,6 +5,8 @@ import { readFile, writeFile, rename } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { decorateNativeMcp } from './native-mcp.mjs';
+import { browserBoxServers } from './box-browser-mcp.mjs';
+import { createLocalMcpWriter } from './local-mcp-writer.mjs';
 
 const empty = () => ({ mcpServers: {} });
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -114,8 +116,15 @@ export async function startLocalHostMcp(context, library, {
   const unavailable = async () => { throw new Error('This local Host supports configured stdio MCP services; account services are unavailable'); };
   const backendMcpExec = new Proxy({}, { get: (_, name) => name === 'then' ? undefined : unavailable });
   const remote = await createRemoteMcp(library);
+  const accountWriter = createLocalMcpWriter({ remote, readLocal:()=>config, validate:validateLocalMcp, idFor,
+    writeLocal:async next=>{
+      await atomicJson(configPath,next);
+      desired=next; configError=undefined;
+      await enqueue(applyDesired);
+    } });
   if (remote.enabled) await remote.refresh().catch(() => log('connector service is starting; retry scheduled'));
   const hostMcp = library.createHostMcp({
+    boxServers: async () => browserBoxServers(context.deps['forever-box'].box),
     accountConfigProvider: async () => ({mcpServers:{...config.mcpServers,...remote.snapshot().config.mcpServers}}),
     accountDisplayConfigProvider: async () => ({ servers: Object.entries(config.mcpServers).map(([name, entry]) => ({
       id: idFor(name), name, serverIdentifier: name, config: entry,
@@ -123,7 +132,8 @@ export async function startLocalHostMcp(context, library, {
     })).concat(remote.snapshot().display.servers) }),
     effectivePluginsProvider: remote.enabled ? remote.effective : async () => [],
     fetchMarketplacePlugins: remote.enabled ? remote.fetchMarketplacePlugins : async () => ({ plugins: [] }),
-    ...(remote.enabled ? { marketplace: remote.marketplace, accountMcpWriter: remote.writer } : {}),
+    accountMcpWriter: accountWriter,
+    ...(remote.enabled ? { marketplace: remote.marketplace } : {}),
     backendMcpExec: remote.enabled ? remote.backend : backendMcpExec, boxMcpExec: guardedExec,
     settingsStore: context.deps.settings, resolveToolsAtTurnStart: true,
     onServersMutated: emit, log,
@@ -222,10 +232,25 @@ export async function startLocalHostMcp(context, library, {
     await hostMcp.dispose();
   });
   return {
-    mcp: await decorateNativeMcp(hostMcp.mcp, { library, enabled: nativeEnabled, permission }),
+    mcp: await decorateNativeMcp(hostMcp.mcp, { library, enabled: nativeEnabled, permission,
+      prepareProvider: async identifier => {
+        if (!/^playwright-proxy-w\d+$/.test(identifier)) return;
+        // A seat is allocated after turn-start discovery. Reconcile before
+        // resolving/executing its first browser call, not just during prewarm.
+        if (browserBoxServers(context.deps['forever-box'].box)[identifier]) await hostMcp.reconcileBoxServers();
+      } }),
     applicationRpc: applications.rpc,
-    management: hostMcp.management, plugins: hostMcp.plugins,
+    management: remote.enabled ? {...hostMcp.management, setInstructions:async args=>{
+      const row=remote.snapshot().display.servers.find(row=>String(row.id)===String(args.serverId));
+      if(row){
+        await remote.original('setMcpCustomInstructions',{serverId:String(row.id),instructions:args.instructions});
+        await remote.refresh();
+      }
+      return hostMcp.management.setInstructions(args);
+    }} : hostMcp.management,
+    plugins: hostMcp.plugins,
     listBoxServers: names => hostMcp.listBoxServers(names),
+    attachBoxServers: () => hostMcp.reconcileBoxServers(),
     subscribeToAuthCompletion: () => () => {},
     noteAuthCompletedElsewhere: hostMcp.noteAuthCompletedElsewhere,
     subscribeToServersUpdated: listener => { listeners.add(listener); return () => listeners.delete(listener); },

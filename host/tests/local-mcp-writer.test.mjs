@@ -1,0 +1,16 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createLocalMcpWriter} from '../runtime/local-mcp-writer.mjs';
+import {validateLocalMcp} from '../runtime/host-mcp.mjs';
+test('native add/remove edits persist local stdio servers and leave remote entries alone',async()=>{
+  let local={mcpServers:{old:{command:'node',args:[]}}};
+  const remote={enabled:true,writer:{installPlugin(){}},snapshot:()=>({config:{mcpServers:{'host-a':{url:'https://example.test/mcp',type:'http'}}},display:{servers:[{id:'9',serverIdentifier:'host-a'}]}})};
+  const writer=createLocalMcpWriter({remote,readLocal:()=>local,writeLocal:async next=>{local=next;},validate:validateLocalMcp,idFor:()=> '7'});
+  const editable=await writer.getConfigForEdit();assert.equal(editable.serverIdsByName.old,'7');
+  editable.config.mcpServers.added={command:'python',args:['server.py']};delete editable.config.mcpServers.old;
+  await writer.setConfig(editable.config);
+  assert.deepEqual(Object.keys(local.mcpServers),['added']);
+  assert.equal(typeof writer.installPlugin,'function');
+  await assert.rejects(writer.setConfig({mcpServers:{bad:{url:'https://other.test/mcp'}}}),/Connect Apps/);
+  assert.deepEqual(Object.keys(local.mcpServers),['added']);
+});

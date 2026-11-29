@@ -11,7 +11,7 @@ const asMcpResult = (library, result) => library.McpResult.fromJson({ success: {
 } });
 
 /** Use original dynamic tool discovery, result/image persistence and permission cards. */
-export async function decorateNativeMcp(original, { library, permission, enabled, request, base }) {
+export async function decorateNativeMcp(original, { library, permission, enabled, request, base, prepareProvider }) {
   const native = await createNativeDesktop({ permission, enabled, request, base });
   let computers = [];
   async function discover() {
@@ -25,7 +25,10 @@ export async function decorateNativeMcp(original, { library, permission, enabled
   return {
     ...original,
     getTools: async (...args) => [...await original.getTools(...args), ...await discover()],
-    resolveToolTransport: async identifier => identifier.startsWith('local_mac_') ? 'http' : original.resolveToolTransport(identifier),
+    resolveToolTransport: async identifier => {
+      await prepareProvider?.(identifier);
+      return identifier.startsWith('local_mac_') ? 'http' : original.resolveToolTransport(identifier);
+    },
     createStateExecutor(...args) {
       const executor = original.createStateExecutor(...args);
       return { async execute(...callArgs) {
@@ -53,8 +56,11 @@ export async function decorateNativeMcp(original, { library, permission, enabled
             toolId: call.toolName, arguments: values(call.args), signal: ctx.signal }));
         } finally { grants.completeScope(scope); }
       } }, ...args);
-      return { execute: (ctx, call) => call.providerIdentifier.startsWith('local_mac_')
-        ? nativeExecutor.execute(ctx, call) : executor.execute(ctx, call) };
+      return { async execute(ctx, call) {
+        await prepareProvider?.(call.providerIdentifier);
+        return call.providerIdentifier.startsWith('local_mac_')
+          ? nativeExecutor.execute(ctx, call) : executor.execute(ctx, call);
+      } };
     },
   };
 }
