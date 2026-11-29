@@ -29,21 +29,24 @@ function deferred() {
 
 /** Minimal stand-in for the original Host library around the box Exec client. */
 function fakeLibrary(box) {
-  const calls = { listTools: 0, loadServers: [], restarts: 0, disposed: 0 };
+  const calls = { listTools: 0, loadServers: [], restarts: 0, disposed: 0, hostMcpOptions: null };
   const library = {
     createBoxSandMcpExec: () => ({
       listTools: async () => { calls.listTools++; return box.listTools(); },
       loadServers: async value => { calls.loadServers.push(JSON.parse(value)); return {}; },
       executeTool: async () => { throw new Error('not used'); },
     }),
-    createHostMcp: () => ({
-      management: { restart: async () => { calls.restarts++; } },
-      plugins: { listServers: async () => ({ servers: [] }) },
-      mcp: { getCustomInstructions: async () => new Map() },
-      listBoxServers: async () => [],
-      noteAuthCompletedElsewhere() {},
-      dispose: async () => { calls.disposed++; },
-    }),
+    createHostMcp: options => {
+      calls.hostMcpOptions = options;
+      return {
+        management: { restart: async () => { calls.restarts++; } },
+        plugins: { listServers: async () => ({ servers: [] }) },
+        mcp: { getCustomInstructions: async () => new Map() },
+        listBoxServers: async () => [],
+        noteAuthCompletedElsewhere() {},
+        dispose: async () => { calls.disposed++; },
+      };
+    },
     createContext: () => ({}),
   };
   return { library, calls };
@@ -152,4 +155,15 @@ test('stopping Host is not held hostage by an apply blocked on the box', async t
   await h.stop();
   assert.ok(Date.now() - started < 1_500, `stop took ${Date.now() - started}ms`);
   assert.equal(h.calls.disposed, 1);
+});
+
+test('accountMcpWriter.getConfigForEdit sees desired mcp.json servers before the box finishes booting', async t => {
+  const box = deferred();
+  const h = await harness(t, { listTools: () => box.promise }, {
+    'mcp.json': JSON.stringify({ mcpServers: { kept: { command: 'node', args: ['a.mjs'] } } }),
+  });
+  await startLocalHostMcp(h.context, h.library, { stopDrainMs: 50 });
+  const editable = await h.calls.hostMcpOptions.accountMcpWriter.getConfigForEdit();
+  assert.deepEqual(Object.keys(editable.config.mcpServers), ['kept']);
+  box.resolve([]);
 });

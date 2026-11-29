@@ -24,4 +24,6 @@ test('configured accounts report sign-in and removal uses the local connector AP
   await remote.backend.deleteAccount({serverId:7,accountKey:'default'});
   assert.deepEqual(writes[0],{method:'removeMcpAccount',args:{serverId:'7',accountLabel:'default'}});
   assert.equal(remote.snapshot().display.servers.length,0);
+  await assert.rejects(remote.backend.checkAuthStatus(), /not configured or its server identity is ambiguous/);
+  await assert.rejects(remote.backend.deleteAccount({}), /not configured or its server identity is ambiguous/);
 });
